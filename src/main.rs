@@ -1337,13 +1337,16 @@ mod app {
                             );
                             ctx.shared.pe_config.lock(|cfg| {
                                 let idx = preset_index as usize;
-                                // Extend presets vec if needed
-                                while cfg.presets.len() <= idx {
-                                    cfg.presets
+                                // Extend presets vec if needed, stop when it is full
+                                while cfg.presets.len() <= idx
+                                    && cfg
+                                        .presets
                                         .push(midi_controller::config::Preset::default())
-                                        .ok();
+                                        .is_ok()
+                                {}
+                                if let Some(slot) = cfg.presets.get_mut(idx) {
+                                    *slot = preset;
                                 }
-                                cfg.presets[idx] = preset;
                             });
                             store.save_preset(preset_index, &versioned).await;
                             // Write initial state from preset defaults to EEPROM
