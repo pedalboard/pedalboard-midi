@@ -104,6 +104,10 @@ persist task init
 
 **Runtime state** (active preset, per-preset toggle/cycle state) persists to AT24CS01 EEPROM (128 bytes at I²C 0x50), not flash—avoids wear from frequent updates.
 
+- **Capacity:** each preset state takes 14 bytes (6 toggles, 6 cycle positions, 2 encoder values), plus a 2-byte header. 128 bytes hold the state of the **first 9 presets**. The state of presets 10–32 is not restored after a power cycle.
+- **Addressing:** the firmware uses 1-byte word addresses and 8-byte pages. Larger EEPROMs with 2-byte word addresses (e.g. AT24CS32) are not supported yet, see [pedalboard-hw#24](https://github.com/pedalboard/pedalboard-hw/issues/24).
+- The serial number of the AT24CS01 is not used; the USB serial number comes from the flash chip.
+
 ## Flash Key Ranges
 
 - **PE (Property Exchange):** primary config path. Presets uploaded via MIDI-CI PE Set, stored as structured blobs. Drives button actions, encoders, labels, LED colors.

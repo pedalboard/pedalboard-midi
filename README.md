@@ -11,7 +11,7 @@ Handles all real-time MIDI control: button input, encoder rotation, expression p
 - **RTIC v2** async tasks on single core (RP2040)
 - **PE (Property Exchange)** for preset config via MIDI-CI SysEx
 - **Flash persistence** via `sequential-storage` (64KB, wear-leveled)
-- **EEPROM state** (AT24CS01) for runtime toggle/encoder state across power cycles
+- **EEPROM state** (AT24CS01) for runtime toggle/encoder state of the first 9 presets across power cycles
 
 See [docs/architecture.md](docs/architecture.md) for task structure, priority levels, and storage design.
 
