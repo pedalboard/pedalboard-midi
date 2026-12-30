@@ -17,14 +17,42 @@ pub struct SetResult {
     pub reply: Vec<u8, 256>,
 }
 
+/// Check that a Set Property request addresses a writable resource and that its
+/// decoded body fits into `MAX_PRESET_SIZE`.
+fn validate(resource: u8, body: &[u8]) -> property_exchange::PeStatus {
+    let is_preset = usize::from(resource) < config::MAX_PRESETS;
+    let is_system = matches!(
+        resource,
+        config::GLOBAL_CONFIG_RESOURCE | config::SYSTEM_COMMAND_RESOURCE
+    );
+    if !is_preset && !is_system {
+        return property_exchange::PeStatus::NotFound;
+    }
+    // Mcoded7: every group of up to 7 data bytes is preceded by one high-bits byte
+    let decoded_len = body.len() - body.len().div_ceil(8);
+    if decoded_len > crate::MAX_PRESET_SIZE {
+        return property_exchange::PeStatus::FormatError;
+    }
+    property_exchange::PeStatus::Ok
+}
+
 /// Handle a PE Set Property SysEx message.
 /// Returns None if the message is not a valid Set Property.
+/// Rejected requests get an error reply and no command.
 pub fn handle_set(sysex: &[u8]) -> Option<SetResult> {
     if !property_exchange::is_set_property(sysex) {
         return None;
     }
 
     let data = property_exchange::extract_set_property(sysex)?;
+
+    let status = validate(data.resource, data.body);
+    if status != property_exchange::PeStatus::Ok {
+        return Some(SetResult {
+            command: None,
+            reply: set_reply(sysex, status),
+        });
+    }
 
     let mut decoded = [0u8; crate::MAX_PRESET_SIZE];
     let dec_len = property_exchange::decode_mcoded7(data.body, &mut decoded);
@@ -59,17 +87,21 @@ pub fn handle_set(sysex: &[u8]) -> Option<SetResult> {
             .map(|blob| PersistCommand::SavePreset(data.resource, blob))
     };
 
-    // Build ACK reply
-    let req_id = property_exchange::request_id(sysex);
-    let src_muid = property_exchange::source_muid(sysex);
+    Some(SetResult {
+        command,
+        reply: set_reply(sysex, property_exchange::PeStatus::Ok),
+    })
+}
+
+/// Build the reply SysEx for a Set Property request.
+fn set_reply(sysex: &[u8], status: property_exchange::PeStatus) -> Vec<u8, 256> {
     let reply_data = property_exchange::build_set_reply(
         [0x01, 0x02, 0x03, 0x04],
-        src_muid,
-        req_id,
-        property_exchange::PeStatus::Ok,
+        property_exchange::source_muid(sysex),
+        property_exchange::request_id(sysex),
+        status,
     );
     let mut reply = Vec::new();
     reply.extend_from_slice(&reply_data).ok();
-
-    Some(SetResult { command, reply })
+    reply
 }
