@@ -761,7 +761,7 @@ checksum = "c3c8dda44ff03a2f238717214da50f65d5a53b45cd213a7370424ffdb6fae815"
 [[package]]
 name = "midi-controller"
 version = "0.7.1"
-source = "git+https://github.com/pedalboard/midi-controller#6c34cecd1d5e277909422945da2cb9abd5b75f15"
+source = "git+https://github.com/pedalboard/midi-controller#40ed25dc33c2a597649b38b79c04e521e35dfaf7"
 dependencies = [
  "bitflags 2.13.0",
  "heapless 0.9.3",

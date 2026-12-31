@@ -40,6 +40,7 @@ pub mod action;
 pub mod combo;
 pub mod config_mode;
 pub mod display;
+pub mod eeprom;
 pub mod events;
 pub mod ledring;
 pub mod leds;

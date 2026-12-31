@@ -35,6 +35,7 @@ mod app {
     use embedded_hal::digital::OutputPin;
     use embedded_hal_bus::i2c::AtomicDevice;
     use embedded_hal_bus::util::AtomicCell;
+    use pedalboard_midi::eeprom::{self, Eeprom};
     use pedalboard_midi::leds::{Led, LedEvent};
     use pedalboard_midi::persist::PERSIST_CAPACITY;
     use pedalboard_midi::system_status::SystemStatus;
@@ -120,6 +121,7 @@ mod app {
         state_store: midi_controller::state::PresetStateStore,
         presets_skipped: u8,
         button_active: [bool; 6],
+        eeprom: Eeprom,
     }
 
     #[local]
@@ -309,14 +311,17 @@ mod app {
             &clocks.system_clock,
         );
 
-        // Read runtime state from EEPROM (data address 0x50)
+        // Read runtime state from EEPROM
+        let write_cycle = clocks.system_clock.freq().to_kHz() * (eeprom::WRITE_CYCLE_MS + 1);
+        let eeprom = Eeprom::detect(&mut i2c, || cortex_m::asm::delay(write_cycle));
+        info!("EEPROM: {} bytes used for runtime state", eeprom.size());
         let mut restored_state = midi_controller::state::PresetStateStore::new();
         let mut restored_active: u8 = 0;
         {
-            use embedded_hal::i2c::I2c;
-            let mut buf = [0u8; 128];
-            if i2c.write_read(0x50u8, &[0x00u8], &mut buf).is_ok() {
-                if let Some(store) = midi_controller::state::PresetStateStore::from_eeprom(&buf) {
+            let mut buf = [0u8; midi_controller::state::EEPROM_SIZE_FULL];
+            let buf = &mut buf[..eeprom.size()];
+            if eeprom.read(&mut i2c, buf).is_ok() {
+                if let Some(store) = midi_controller::state::PresetStateStore::from_eeprom(buf) {
                     restored_active = store.active_index();
                     restored_state = store;
                     info!("EEPROM: restored runtime state, preset {}", restored_active);
@@ -395,6 +400,7 @@ mod app {
                 state_store: restored_state,
                 presets_skipped: 0,
                 button_active: [false; 6],
+                eeprom,
             },
             Local {
                 uart_midi_out,
@@ -431,7 +437,7 @@ mod app {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[task(priority = 2, local = [inputs, uart_midi_out, din_thru_receiver, trigger_receiver], shared = [active_preset, pe_config, global_config, state_store, button_active])]
+    #[task(priority = 2, local = [inputs, uart_midi_out, din_thru_receiver, trigger_receiver], shared = [active_preset, pe_config, global_config, state_store, button_active, &eeprom])]
     async fn poll_input(
         mut ctx: poll_input::Context,
         mut sender: Sender<'static, UsbMidiEventPacket, USB_OUT_CAPACITY>,
@@ -454,6 +460,7 @@ mod app {
             GIG_MODE_CAPACITY,
         >,
     ) {
+        let eeprom = *ctx.shared.eeprom;
         let inputs = ctx.local.inputs;
         let uart_midi_out = ctx.local.uart_midi_out;
         let din_thru_receiver = ctx.local.din_thru_receiver;
@@ -895,16 +902,11 @@ mod app {
                         ctx.shared.button_active.lock(|ba| *ba = pe.button_active());
                     }
                 }
-                // Persist state changes to EEPROM/flash
-                if result.preset_changed || led_dirty {
+                // Persist state changes to EEPROM
+                if led_dirty {
                     use pedalboard_midi::persist::PersistCommand;
-                    if result.preset_changed {
-                        persist_sender
-                            .try_send(PersistCommand::SaveActivePreset(new_preset))
-                            .ok();
-                    }
                     persist_sender
-                        .try_send(PersistCommand::SaveState(pe.eeprom_state()))
+                        .try_send(PersistCommand::SaveState(pe.eeprom_state(eeprom.size())))
                         .ok();
                 }
             }
@@ -1196,13 +1198,14 @@ mod app {
         }
     }
 
-    #[task(local = [eeprom_i2c], shared = [pe_config, global_config, active_preset, state_store, presets_skipped])]
+    #[task(local = [eeprom_i2c], shared = [pe_config, global_config, active_preset, state_store, presets_skipped, &eeprom])]
     async fn persist(
         mut ctx: persist::Context,
         mut receiver: Receiver<'static, pedalboard_midi::persist::PersistCommand, PERSIST_CAPACITY>,
         mut status_sender: Sender<'static, SystemStatus, SYSTEM_STATUS_CAPACITY>,
     ) {
-        let eeprom = ctx.local.eeprom_i2c;
+        let eeprom = *ctx.shared.eeprom;
+        let eeprom_i2c = ctx.local.eeprom_i2c;
         info!("config persistence: loading from flash");
         if let Some(mut store) = pedalboard_midi::storage::ConfigStore::try_new() {
             info!("config persistence ready");
@@ -1354,9 +1357,6 @@ mod app {
                                 let mut state_store =
                                     midi_controller::state::PresetStateStore::new();
                                 for (i, p) in cfg.presets.iter().enumerate() {
-                                    if i >= midi_controller::state::EEPROM_MAX_PRESETS {
-                                        break;
-                                    }
                                     if !p.defaults.button_active.is_empty()
                                         || !p.defaults.encoder_values.is_empty()
                                     {
@@ -1366,36 +1366,25 @@ mod app {
                                         );
                                     }
                                 }
-                                let mut buf = [0u8; 128];
-                                state_store.to_eeprom(&mut buf);
+                                let mut buf = [0u8; midi_controller::state::EEPROM_SIZE_FULL];
+                                state_store.to_eeprom(&mut buf[..eeprom.size()]);
                                 buf
                             });
-                            use embedded_hal::i2c::I2c;
-                            for page in 0..16 {
-                                let offset = page * 8;
-                                let mut wbuf = [0u8; 9];
-                                wbuf[0] = offset as u8;
-                                wbuf[1..9].copy_from_slice(&buf[offset..offset + 8]);
-                                eeprom.write(0x50u8, &wbuf).ok();
-                                Mono::delay(5.millis()).await;
+                            for (page, bytes) in
+                                buf[..eeprom.size()].chunks(eeprom.page_size()).enumerate()
+                            {
+                                eeprom.write_page(eeprom_i2c, page, bytes).ok();
+                                Mono::delay(u64::from(eeprom::WRITE_CYCLE_MS).millis()).await;
                             }
                         } else {
                             warn!("preset {} deserialize failed", preset_index);
                         }
                     }
-                    PersistCommand::SaveActivePreset(idx) => {
-                        store.save(8, 0, 0, idx as u16).await;
-                    }
                     PersistCommand::SaveState(data) => {
-                        // Write to AT24CS01 EEPROM at 0x50 in 8-byte pages
-                        use embedded_hal::i2c::I2c;
-                        for page in 0..16 {
-                            let offset = page * 8;
-                            let mut wbuf = [0u8; 9];
-                            wbuf[0] = offset as u8;
-                            wbuf[1..9].copy_from_slice(&data[offset..offset + 8]);
-                            eeprom.write(0x50u8, &wbuf).ok();
-                            Mono::delay(5.millis()).await;
+                        // Write to EEPROM page by page
+                        for (page, bytes) in data.chunks(eeprom.page_size()).enumerate() {
+                            eeprom.write_page(eeprom_i2c, page, bytes).ok();
+                            Mono::delay(u64::from(eeprom::WRITE_CYCLE_MS).millis()).await;
                         }
                     }
                     PersistCommand::EraseAll => {
@@ -1403,15 +1392,14 @@ mod app {
                         Mono::delay(200.millis()).await;
                         store.erase_all().await;
                         // Clear EEPROM runtime state
-                        let buf = midi_controller::state::DefaultPresetStateStore::cleared_eeprom();
-                        use embedded_hal::i2c::I2c;
-                        for page in 0..16 {
-                            let offset = page * 8;
-                            let mut wbuf = [0u8; 9];
-                            wbuf[0] = offset as u8;
-                            wbuf[1..9].copy_from_slice(&buf[offset..offset + 8]);
-                            eeprom.write(0x50u8, &wbuf).ok();
-                            Mono::delay(5.millis()).await;
+                        let mut buf = [0u8; midi_controller::state::EEPROM_SIZE_FULL];
+                        midi_controller::state::DefaultPresetStateStore::new()
+                            .to_eeprom(&mut buf[..eeprom.size()]);
+                        for (page, bytes) in
+                            buf[..eeprom.size()].chunks(eeprom.page_size()).enumerate()
+                        {
+                            eeprom.write_page(eeprom_i2c, page, bytes).ok();
+                            Mono::delay(u64::from(eeprom::WRITE_CYCLE_MS).millis()).await;
                         }
                         info!("factory reset: storage + presets + eeprom erased, rebooting");
                         Mono::delay(1000.millis()).await;
