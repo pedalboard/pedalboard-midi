@@ -10,7 +10,7 @@ pub enum PersistCommand {
     /// Persist the active preset index.
     SaveActivePreset(u8),
     /// Persist runtime state to EEPROM.
-    SaveState(heapless::Vec<u8, 128>),
+    SaveState(heapless::Vec<u8, { midi_controller::state::EEPROM_SIZE_FULL }>),
     /// Factory reset: erase all flash + EEPROM.
     EraseAll,
     /// Reboot the device.

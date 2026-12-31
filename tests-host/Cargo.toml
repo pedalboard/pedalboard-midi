@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 embedded-graphics = "0.8.1"
+embedded-hal = "1.0.0"
 embedded-text = "0.7.2"
 heapless = "0.9.3"
 midi-controller = { git = "https://github.com/pedalboard/midi-controller" }
@@ -32,3 +33,7 @@ path = "tests/config_mode.rs"
 [[test]]
 name = "combo"
 path = "tests/combo.rs"
+
+[[test]]
+name = "eeprom"
+path = "tests/eeprom.rs"

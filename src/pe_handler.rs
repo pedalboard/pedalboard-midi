@@ -207,12 +207,15 @@ impl PeHandler {
         result
     }
 
-    /// Serialize current state to EEPROM buffer.
-    pub fn eeprom_state(&self) -> heapless::Vec<u8, 128> {
-        let mut buf = [0u8; 128];
-        let store = self.ctrl.snapshot_store();
-        store.to_eeprom(&mut buf);
-        heapless::Vec::from_slice(&buf).unwrap_or_default()
+    /// Serialize current state for an EEPROM with `size` bytes.
+    pub fn eeprom_state(
+        &self,
+        size: usize,
+    ) -> heapless::Vec<u8, { midi_controller::state::EEPROM_SIZE_FULL }> {
+        let mut buf = heapless::Vec::new();
+        buf.resize(size, 0).ok();
+        self.ctrl.snapshot_store().to_eeprom(&mut buf);
+        buf
     }
 
     /// Returns true if any button is currently held.

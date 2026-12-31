@@ -102,11 +102,17 @@ persist task init
 | `0x0000..0x7FFF` | `block[15:13] \| section[12:8] \| index[7:0]` | Legacy config values (unused, reserved key range) |
 | `0x8000..0x80FF` | `0x8000 \| preset_index` | Preset blobs (postcard-serialized, variable length) |
 
-**Runtime state** (active preset, per-preset toggle/cycle state) persists to AT24CS01 EEPROM (128 bytes at I²C 0x50), not flash—avoids wear from frequent updates.
+**Runtime state** (active preset, per-preset toggle/cycle state) persists to an EEPROM at I²C address 0x50, not flash—avoids wear from frequent updates.
 
-- **Capacity:** each preset state takes 14 bytes (6 toggles, 6 cycle positions, 2 encoder values), plus a 2-byte header. 128 bytes hold the state of the **first 9 presets**. The state of presets 10–32 is not restored after a power cycle.
-- **Addressing:** the firmware uses 1-byte word addresses and 8-byte pages. Larger EEPROMs with 2-byte word addresses (e.g. AT24CS32) are not supported yet, see [pedalboard-hw#24](https://github.com/pedalboard/pedalboard-hw/issues/24).
-- The serial number of the AT24CS01 is not used; the USB serial number comes from the flash chip.
+Two types are supported (`src/eeprom.rs`). Each preset state takes 14 bytes (6 toggles, 6 cycle positions, 2 encoder values), plus a 2-byte header.
+
+| EEPROM | Word address | Page | State restored after a power cycle |
+|--------|--------------|------|------------------------------------|
+| AT24CS32 (4 KB) | 2 bytes | 32 bytes | all 32 presets |
+| AT24CS01 (128 bytes) | 1 byte | 8 bytes | first 9 presets |
+
+- **Detection:** the first byte of the stored state is different for the two types. Without valid state the firmware writes 3 bytes and reads them back to find out how the EEPROM is addressed.
+- The serial number of the EEPROM is not used; the USB serial number comes from the flash chip.
 
 ## Flash Key Ranges
 
