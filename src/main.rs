@@ -902,14 +902,9 @@ mod app {
                         ctx.shared.button_active.lock(|ba| *ba = pe.button_active());
                     }
                 }
-                // Persist state changes to EEPROM/flash
-                if result.preset_changed || led_dirty {
+                // Persist state changes to EEPROM
+                if led_dirty {
                     use pedalboard_midi::persist::PersistCommand;
-                    if result.preset_changed {
-                        persist_sender
-                            .try_send(PersistCommand::SaveActivePreset(new_preset))
-                            .ok();
-                    }
                     persist_sender
                         .try_send(PersistCommand::SaveState(pe.eeprom_state(eeprom.size())))
                         .ok();
@@ -1384,9 +1379,6 @@ mod app {
                         } else {
                             warn!("preset {} deserialize failed", preset_index);
                         }
-                    }
-                    PersistCommand::SaveActivePreset(idx) => {
-                        store.save(8, 0, 0, idx as u16).await;
                     }
                     PersistCommand::SaveState(data) => {
                         // Write to EEPROM page by page
