@@ -457,7 +457,7 @@ pub fn summarize_encoder(preset: &midi_controller::config::Preset, index: usize)
 
     let mut info = EncoderInfo::default();
 
-    let Some(enc) = preset.encoders.get(index) else {
+    let Some(enc) = preset.encoders.get(index).filter(|e| e.is_set()) else {
         return info;
     };
 
@@ -480,7 +480,7 @@ pub fn summarize_encoder(preset: &midi_controller::config::Preset, index: usize)
 pub fn summarize_analog(preset: &midi_controller::config::Preset, index: usize) -> AnalogInfo {
     let mut info = AnalogInfo::default();
 
-    let Some(analog) = preset.analog.get(index) else {
+    let Some(analog) = preset.analog.get(index).filter(|a| a.is_set()) else {
         return info;
     };
 
