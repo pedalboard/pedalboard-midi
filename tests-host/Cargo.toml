@@ -57,3 +57,7 @@ path = "tests/pending_display.rs"
 [[test]]
 name = "screen"
 path = "tests/screen.rs"
+
+[[test]]
+name = "preset_viewer"
+path = "tests/preset_viewer.rs"

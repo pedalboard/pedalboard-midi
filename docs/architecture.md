@@ -137,6 +137,16 @@ The `Config` struct lives in a shared RTIC resource protected by a critical-sect
 
 `src/i2c.rs` limits every wait to 10 ms and reports every missing acknowledge. After a timeout it resets the I²C controller and frees the bus. After any display error, `display_out` sets the displays up again and redraws them, at most once a second. A display that doesn't answer, at the start or later, is tried again every second (`src/screen.rs`) and drawn as soon as it answers. Config mode shows the number of errors since the start. It keeps rising while a display is missing.
 
+## Config mode
+
+Hold both encoders for a second to open or close config mode. It starts with the diagnostics: the controls show what they send and still send it.
+
+A short press of the Vol encoder switches to the preset viewer and back. The left display lists all presets, the right one shows the details of one preset. Turn Vol to scroll.
+
+- `>` is the viewed preset, `*` the active one, `+` a button with a long press action.
+- The viewer changes nothing: `InputGate` blocks buttons, encoders and pedals, also A+F. Only the release of a button that was pressed before still passes. MIDI clock and thru keep running.
+- `viewed_preset` is a shared value and not a queue, so fast scrolling only draws the last position.
+
 ## CM5 status
 
 The bridge on the CM5 sends its status every second and on every change. The controller only shows it and never changes the mode by itself: A+F sends a request, and the display follows the answer.

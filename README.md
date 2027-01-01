@@ -28,6 +28,8 @@ pedalboard-cli monitor               # real-time MIDI output
 pedalboard-cli flash firmware.uf2    # flash new firmware
 ```
 
+To check the presets without a laptop, hold both encoders for a second and press the left one briefly.
+
 Configuration is defined as YAML setlists — version-controlled, diffable, one file per rig.
 
 ## Building
