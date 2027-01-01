@@ -48,6 +48,7 @@ mod app {
     use rp2040_hal::{
         adc::{Adc, AdcPin},
         clocks::init_clocks_and_plls,
+        dma::DMAExt,
         fugit::{HertzU32, RateExtU32},
         gpio::{
             bank0::{
@@ -65,15 +66,13 @@ mod app {
         usb::UsbBus,
         Clock, Sio, Watchdog,
     };
-    use smart_leds::{brightness, SmartLedsWrite};
+    use smart_leds::brightness;
     use usb_device::{
         class_prelude::UsbBusAllocator,
         device::{StringDescriptors, UsbDeviceBuilder, UsbVidPid},
         prelude::UsbDeviceState,
     };
     use usbd_midi::{CableNumber, UsbMidiClass, UsbMidiEventPacket, UsbMidiPacketReader};
-
-    use ws2812_pio::Ws2812Direct;
 
     type MidiUartPins = (
         Pin<Gpio0, FunctionUart, PullDown>,
@@ -98,12 +97,6 @@ mod app {
             Pin<Gpio24, FunctionI2C, PullUp>,
             Pin<Gpio25, FunctionI2C, PullUp>,
         ),
-    >;
-
-    type LedPio = Ws2812Direct<
-        rp2040_hal::pac::PIO0,
-        rp2040_hal::pio::SM0,
-        Pin<Gpio11, rp2040_hal::gpio::FunctionPio0, PullDown>,
     >;
 
     type DigInPin<P> = Pin<P, FunctionSio<SioInput>, PullUp>;
@@ -141,7 +134,7 @@ mod app {
         uart_midi_in: MidiIn,
         cm5_console: Cm5Console,
         inputs: InputPins,
-        led_spi: LedPio,
+        led_strip: crate::hmi::led_strip::LedStrip,
         displays: crate::hmi::display::Displays<
             AtomicDevice<'static, I2CBus>,
             AtomicDevice<'static, I2CBus>,
@@ -177,7 +170,8 @@ mod app {
     #[init(local = [
         usb_bus: MaybeUninit<usb_device::bus::UsbBusAllocator<UsbBus>> = MaybeUninit::uninit(),
         i2c_bus: MaybeUninit<AtomicCell<I2CBus>> = MaybeUninit::uninit(),
-        adc: MaybeUninit<rp2040_hal::adc::Adc> = MaybeUninit::uninit()
+        adc: MaybeUninit<rp2040_hal::adc::Adc> = MaybeUninit::uninit(),
+        led_frame: crate::hmi::led_strip::Frame = [0; pedalboard_midi::leds::LED_OUTPUTS]
     ])]
     fn init(ctx: init::Context) -> (Shared, Local) {
         // Check if we recovered from a crash (must be before any RAM init)
@@ -319,7 +313,15 @@ mod app {
         let led_pin: Pin<Gpio11, rp2040_hal::gpio::FunctionPio0, PullDown> =
             pins.gpio11.into_function();
         let (mut pio0, sm0, _, _, _) = ctx.device.PIO0.split(&mut resets);
-        let led_spi = Ws2812Direct::new(led_pin, &mut pio0, sm0, clocks.peripheral_clock.freq());
+        let dma = ctx.device.DMA.split(&mut resets);
+        let led_strip = crate::hmi::led_strip::LedStrip::new(
+            led_pin,
+            &mut pio0,
+            sm0,
+            dma.ch0,
+            ctx.local.led_frame,
+            clocks.system_clock.freq().to_Hz(),
+        );
 
         // Configure I²C for OLED display
         // First check if the bus is healthy (SDA not stuck low)
@@ -437,7 +439,7 @@ mod app {
                 uart_midi_in,
                 cm5_console,
                 inputs,
-                led_spi,
+                led_strip,
                 displays,
                 debug_led,
                 led_sender_usb: led_sender,
@@ -1475,7 +1477,7 @@ mod app {
         }
     }
 
-    #[task(priority = 2, local = [led_spi, leds: pedalboard_midi::leds::Leds = pedalboard_midi::leds::Leds::new()])]
+    #[task(priority = 2, local = [led_strip, leds: pedalboard_midi::leds::Leds = pedalboard_midi::leds::Leds::new()])]
     async fn led_out(
         ctx: led_out::Context,
         mut receiver: Receiver<'static, LedEvent, LED_CAPACITY>,
@@ -1494,9 +1496,8 @@ mod app {
             // Render and write
             let data = leds.render();
             ctx.local
-                .led_spi
-                .write(brightness(data.iter().cloned(), 128))
-                .unwrap();
+                .led_strip
+                .write(brightness(data.iter().cloned(), 128));
 
             // 50Hz frame rate = 20ms
             Mono::delay(20.millis()).await;
