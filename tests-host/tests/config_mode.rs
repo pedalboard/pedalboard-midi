@@ -37,6 +37,7 @@ fn test_context() -> ConfigContext<'static> {
         din_enabled: true,
         midi_clock: false,
         bpm: 120,
+        display_errors: 0,
         din_to_usb_thru: true,
         usb_to_din_thru: false,
         usb_to_usb_thru: false,

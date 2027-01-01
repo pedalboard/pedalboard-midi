@@ -27,6 +27,15 @@ pub enum DisplayLocation {
     R,
 }
 
+impl DisplayLocation {
+    pub fn index(&self) -> usize {
+        match self {
+            DisplayLocation::L => 0,
+            DisplayLocation::R => 1,
+        }
+    }
+}
+
 pub struct Displays<I2CL, I2CR> {
     display_l: Display<I2CL>,
     display_r: Display<I2CR>,
@@ -47,6 +56,16 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
             display_r,
         }
     }
+    /// Repeat the setup after an error. The content has to be drawn again.
+    pub fn set_up_again(&mut self) {
+        if let Some(driver) = &mut self.display_l.driver {
+            driver.init();
+        }
+        if let Some(driver) = &mut self.display_r.driver {
+            driver.init();
+        }
+    }
+
     pub fn splash_screen(&mut self) {
         self.display_l.splash_screen();
         self.display_r.show();

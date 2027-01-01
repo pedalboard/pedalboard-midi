@@ -6,16 +6,17 @@ The firmware uses RTIC v2 with async tasks on the RP2040. Dispatcher: `SW0_IRQ`.
 
 | Task | Priority | Type | Purpose |
 |------|----------|------|---------|
-| `usb_rx` | 3 | ISR (`USBCTRL_IRQ`) | USB MIDI packet receive, SysEx reassembly, PE dispatch |
-| `midi_in` | 1 (default) | ISR (`UART0_IRQ`) | DIN MIDI input, LED triggers, DIN→USB thru |
-| `poll_input` | 1 | async | Button/encoder/expression polling (5ms), MIDI out, preset switching |
-| `persist` | 1 | async | Flash config store + EEPROM state, load-on-boot, save-on-change |
-| `sysex_processor` | 1 | async | PE SysEx responses → USB out |
-| `send_to_usb_midi` | 1 | async | USB MIDI TX queue drain |
-| `display_out` | 1 | async | OLED rendering (performance view, overlays) |
-| `led_out` | 1 | async | LED ring/single rendering, 50Hz tick loop via PIO |
-| `midi_clock` | 1 | async | BPM-driven MIDI Clock (0xF8) to DIN + USB |
-| `blink` | 1 | async | Debug heartbeat LED (500ms) |
+| `usb_rx` | 3 | ISR (`USBCTRL_IRQ`) | USB MIDI packet receive, SysEx reassembly, PE dispatch and replies |
+| `poll_input` | 2 | async | Button/encoder/expression polling (1ms), MIDI out, preset switching |
+| `send_to_usb_midi` | 2 | async | USB MIDI TX queue drain |
+| `led_out` | 2 | async | LED ring/single rendering via PIO and DMA |
+| `midi_clock` | 2 | async | BPM-driven MIDI Clock (0xF8) to DIN + USB |
+| `midi_in` | 1 | ISR (`UART0_IRQ`) | DIN MIDI input, DIN→USB thru |
+| `display_out` | 0 | async | OLED rendering (performance view, overlays, badge) |
+| `persist` | 0 | async | Flash config store + EEPROM state, load-on-boot, save-on-change |
+| `blink` | 0 | async | Debug heartbeat LED (500ms) |
+
+Drawing blocks the other tasks of priority 0 for up to 0.2 s per display, so nothing that handles MIDI may run there. `PendingDisplay` keeps only the newest value per display, because encoder steps arrive faster than they can be drawn.
 
 Inter-task communication uses `rtic_sync::channel` (bounded, lock-free).
 
@@ -23,32 +24,32 @@ Inter-task communication uses `rtic_sync::channel` (bounded, lock-free).
 
 ```mermaid
 graph LR
-    subgraph "Priority 3 (ISR)"
-        USB_RX[usb_rx<br/>SysEx · PE Set/Get]
-        MIDI_IN[midi_in<br/>DIN MIDI input]
+    subgraph "ISR"
+        USB_RX[usb_rx, priority 3<br/>SysEx · PE Set/Get]
+        MIDI_IN[midi_in, priority 1<br/>DIN MIDI input]
     end
 
-    subgraph "Priority 1 (Async Tasks)"
+    subgraph "Priority 2 (Async Tasks)"
         POLL[poll_input<br/>1ms loop · events]
-        DISPLAY[display_out<br/>200ms loop · labels]
-        LED[led_writer<br/>SPI render]
-        SYSEX[sysex_processor<br/>PE responses]
-        PERSIST[persist<br/>Flash read/write]
         SEND[send_to_usb_midi<br/>USB out queue]
-        BLINK[blink<br/>heartbeat LED]
+        LED[led_out<br/>PIO + DMA]
         CLOCK[midi_clock<br/>BPM sync]
-        MON[mon_off<br/>activity LED timeout]
+    end
+
+    subgraph "Priority 0 (Async Tasks)"
+        DISPLAY[display_out<br/>200ms loop · labels]
+        PERSIST[persist<br/>Flash read/write]
+        BLINK[blink<br/>heartbeat LED]
     end
 
     USB_RX -->|PersistCommand| PERSIST
-    USB_RX -->|SysEx responses| SYSEX
     USB_RX -->|USB packets| SEND
-    MIDI_IN -->|LED data| LED
+    MIDI_IN -->|MIDI| POLL
     POLL -->|USB packets| SEND
     POLL -->|LED data| LED
-    POLL -->|display msgs| DISPLAY
-    SYSEX -->|USB packets| SEND
+    POLL -->|PendingDisplay| DISPLAY
     PERSIST -->|pe_config| POLL
+    CLOCK -->|clock| SEND
 ```
 
 ## PeHandler State Machine
@@ -131,6 +132,10 @@ PE presets and global config share the `persist` task and `ConfigStore` with sep
 | Total RP2040 RAM | 264KB | — |
 
 The `Config` struct lives in a shared RTIC resource protected by a critical-section lock. Presets are deserialized at boot and kept in RAM for zero-latency access during performance.
+
+## Display errors
+
+`src/i2c.rs` limits every wait to 10 ms and reports every missing acknowledge. After a timeout it resets the I²C controller and frees the bus. After any display error, `display_out` sets the displays up again and redraws them, at most once a second. Config mode shows the number of errors since the start.
 
 ## CM5 status
 

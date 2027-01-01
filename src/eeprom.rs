@@ -7,7 +7,7 @@
 use embedded_hal::i2c::I2c;
 use midi_controller::state::{EEPROM_MAGIC_FULL, EEPROM_MAGIC_PARTIAL, EEPROM_SIZE_FULL};
 
-const ADDRESS: u8 = 0x50;
+pub const ADDRESS: u8 = 0x50;
 const MAX_PAGE_SIZE: usize = 32;
 /// Written to an EEPROM without valid state, to find out how it is addressed.
 const PROBE: u8 = 0xA5;
