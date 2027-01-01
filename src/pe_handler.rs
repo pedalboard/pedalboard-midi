@@ -281,16 +281,16 @@ impl PeHandler {
             }
         }
 
-        let fill_vol = ((encoder_values[0] as u16 * 12) / 127).min(12) as u8;
-        anims[6] = RingAnimation {
-            renderer: Renderer::Heatmap(fill_vol),
-            modifier: Modifier::Solid,
-        };
-        let fill_gain = ((encoder_values[1] as u16 * 12) / 127).min(12) as u8;
-        anims[7] = RingAnimation {
-            renderer: Renderer::Heatmap(fill_gain),
-            modifier: Modifier::Solid,
-        };
+        let encoders = preset.encoders.iter().zip(encoder_values);
+        for (anim, (encoder, value)) in anims[NUM_BUTTONS..].iter_mut().zip(encoders) {
+            if encoder.is_set() {
+                let fill = ((value as u16 * 12) / 127).min(12) as u8;
+                *anim = RingAnimation {
+                    renderer: Renderer::Heatmap(fill),
+                    modifier: Modifier::Solid,
+                };
+            }
+        }
 
         anims
     }

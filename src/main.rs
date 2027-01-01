@@ -1847,7 +1847,9 @@ mod app {
                             ctx.shared.pe_config.lock(|cfg| {
                                 let preset = cfg.presets.get(idx);
                                 // Check encoder 0
-                                if let Some(enc) = preset.and_then(|p| p.encoders.first()) {
+                                if let Some(enc) =
+                                    preset.and_then(|p| p.encoders.first().filter(|e| e.is_set()))
+                                {
                                     let enc_cc = match &enc.action {
                                         midi_controller::config::EncoderAction::Cc {
                                             cc, ..
@@ -1875,7 +1877,9 @@ mod app {
                                     }
                                 }
                                 // Check encoder 1
-                                if let Some(enc) = preset.and_then(|p| p.encoders.get(1)) {
+                                if let Some(enc) =
+                                    preset.and_then(|p| p.encoders.get(1).filter(|e| e.is_set()))
+                                {
                                     let enc_cc = match &enc.action {
                                         midi_controller::config::EncoderAction::Cc {
                                             cc, ..
@@ -1903,7 +1907,9 @@ mod app {
                                     }
                                 }
                                 // Check analog 0
-                                if let Some(a) = preset.and_then(|p| p.analog.first()) {
+                                if let Some(a) =
+                                    preset.and_then(|p| p.analog.first().filter(|a| a.is_set()))
+                                {
                                     if a.cc == raw[1] {
                                         let lbl = if a.label.is_empty() {
                                             String::try_from("Exp 1").unwrap_or_default()
@@ -1921,7 +1927,9 @@ mod app {
                                     }
                                 }
                                 // Check analog 1
-                                if let Some(a) = preset.and_then(|p| p.analog.get(1)) {
+                                if let Some(a) =
+                                    preset.and_then(|p| p.analog.get(1).filter(|a| a.is_set()))
+                                {
                                     if a.cc == raw[1] {
                                         let lbl = if a.label.is_empty() {
                                             String::try_from("Exp 2").unwrap_or_default()
