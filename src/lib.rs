@@ -37,12 +37,12 @@ pub const MAX_PE_REPLY_SIZE: usize = 350;
 pub const MIN_USB_OUT_CAPACITY: usize = MAX_PE_REPLY_SIZE / 3 + 1;
 
 pub mod action;
+pub mod cm5;
 pub mod combo;
 pub mod config_mode;
 pub mod display;
 pub mod eeprom;
 pub mod events;
-pub mod gig_mode;
 pub mod ledring;
 pub mod leds;
 pub mod pe_handler;
