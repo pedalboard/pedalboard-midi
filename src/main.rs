@@ -320,19 +320,7 @@ mod app {
         );
 
         // Configure I²C for OLED display
-        // First check if the bus is healthy (SDA not stuck low)
-        let mut sda_test: Pin<_, FunctionSio<SioInput>, PullUp> = pins.gpio24.reconfigure();
-        // Give pull-up time to charge the line
-        cortex_m::asm::delay(1000);
-        let bus_ok = {
-            use embedded_hal::digital::InputPin;
-            sda_test.is_high().unwrap_or(false)
-        };
-        if !bus_ok {
-            defmt::warn!("I2C bus stuck (SDA low) — displays disabled");
-        }
-
-        let sda_pin: Pin<_, FunctionI2C, PullUp> = sda_test.reconfigure();
+        let sda_pin: Pin<_, FunctionI2C, PullUp> = pins.gpio24.reconfigure();
         let scl_pin: Pin<_, FunctionI2C, PullUp> = pins.gpio25.reconfigure();
         let i2c = I2C::i2c0(
             ctx.device.I2C0,
@@ -368,7 +356,6 @@ mod app {
         let mut displays = crate::hmi::display::Displays::new(
             AtomicDevice::new(i2c_bus),
             AtomicDevice::new(i2c_bus),
-            bus_ok,
         );
         displays.splash_screen();
         let (usb_sender, usb_receiver) = make_channel!(UsbMidiEventPacket, USB_OUT_CAPACITY);
@@ -1552,7 +1539,7 @@ mod app {
         let mut shown_badge = Badge::None;
         // Labels of the overlays that are shown, left and right.
         let mut overlay_labels: [Option<String<16>>; 2] = [None, None];
-        let mut recovered_at = now_ms();
+        let mut repaired_at = now_ms();
 
         loop {
             let mut show_overlay = false;
@@ -1648,17 +1635,25 @@ mod app {
                 continue;
             }
 
-            // After an error the picture is incomplete. Set the displays up again and redraw,
-            // at most once a second in case a display stays broken.
-            if now_ms().wrapping_sub(recovered_at) >= 1_000 && DISPLAY_ERRORS.take_new() {
-                warn!("display error, {} so far", DISPLAY_ERRORS.count());
-                displays.set_up_again();
-                displays.draw_performance(&presets[current_preset as usize % presets.len()]);
-                displays.draw_status_badge(badge);
-                shown_badge = badge;
-                overlay_labels = [None, None];
-                overlay_ticks = 0;
-                recovered_at = now_ms();
+            // After an error the picture is incomplete. Set the displays up again and redraw.
+            // Also try a display that doesn't answer, e.g. since the start. Once a second.
+            if now_ms().wrapping_sub(repaired_at) >= 1_000 {
+                let error = DISPLAY_ERRORS.take_new();
+                if error || !displays.all_ready() {
+                    repaired_at = now_ms();
+                    let redraw = displays.repair(error);
+                    // A display that still doesn't answer is no reason to redraw the other one.
+                    DISPLAY_ERRORS.take_new();
+                    if redraw {
+                        warn!("display set up again, {} errors", DISPLAY_ERRORS.count());
+                        displays
+                            .draw_performance(&presets[current_preset as usize % presets.len()]);
+                        displays.draw_status_badge(badge);
+                        shown_badge = badge;
+                        overlay_labels = [None, None];
+                        overlay_ticks = 0;
+                    }
+                }
             }
 
             // SysEx debug mode (currently unused)

@@ -135,7 +135,7 @@ The `Config` struct lives in a shared RTIC resource protected by a critical-sect
 
 ## Display errors
 
-`src/i2c.rs` limits every wait to 10 ms and reports every missing acknowledge. After a timeout it resets the I²C controller and frees the bus. After any display error, `display_out` sets the displays up again and redraws them, at most once a second. Config mode shows the number of errors since the start.
+`src/i2c.rs` limits every wait to 10 ms and reports every missing acknowledge. After a timeout it resets the I²C controller and frees the bus. After any display error, `display_out` sets the displays up again and redraws them, at most once a second. A display that doesn't answer, at the start or later, is tried again every second (`src/screen.rs`) and drawn as soon as it answers. Config mode shows the number of errors since the start. It keeps rising while a display is missing.
 
 ## CM5 status
 
