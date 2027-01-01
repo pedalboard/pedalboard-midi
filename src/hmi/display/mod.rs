@@ -298,12 +298,8 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
         }
     }
 
-    // --- Gig Mode display methods ---
-
-    /// Brief full-screen confirmation on both displays when switching mode.
-    /// `entering` = true → "GIG\nMODE", false → "STUDIO"
-    pub fn draw_gig_confirm(&mut self, entering: bool) {
-        let text = if entering { "GIG\nMODE" } else { "STUDIO" };
+    /// Full-screen message after A+F or when the mode of the CM5 has changed.
+    pub fn draw_mode_change(&mut self, text: &str) {
         let character_style = MonoTextStyle::new(&FONT_10X20, Gray4::WHITE);
         let textbox_style = TextBoxStyleBuilder::new()
             .alignment(HorizontalAlignment::Center)
@@ -326,28 +322,18 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
         }
     }
 
-    /// Draw a small "GIG" badge in button D's INSET gap (right side of left display, top row).
-    /// D's gap runs x=95..128, full row height. Indicator sits at y=3..20, badge below that.
-    pub fn draw_gig_badge(&mut self) {
-        use embedded_graphics::{mono_font::ascii::FONT_7X14, primitives::PrimitiveStyleBuilder};
+    /// Draw the status badge of the CM5, or clear it.
+    pub fn draw_status_badge(&mut self, badge: pedalboard_midi::cm5::Badge) {
+        use pedalboard_midi::{cm5::Badge, views};
+        let (text, filled) = match badge {
+            Badge::None => ("", false),
+            Badge::Gig => ("GIG", false),
+            Badge::GigSafe => ("GIG", true),
+            Badge::Busy => ("...", false),
+            Badge::Problem => ("!", true),
+        };
         if let Some(display) = &mut self.display_l.driver {
-            // Button D inset gap, below the next/prev indicator (which is at y=3..20)
-            // Narrower width to fit the gap, taller font for visibility
-            let badge_rect = Rectangle::new(Point::new(99, 22), Size::new(26, 16));
-            let fill_style = PrimitiveStyleBuilder::new()
-                .fill_color(Gray4::WHITE)
-                .build();
-            badge_rect.into_styled(fill_style).draw(display).ok();
-
-            let label_style = MonoTextStyle::new(&FONT_7X14, Gray4::BLACK);
-            let textbox_style = TextBoxStyleBuilder::new()
-                .alignment(HorizontalAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Middle)
-                .build();
-            TextBox::with_textbox_style("GIG", badge_rect, label_style, textbox_style)
-                .draw(display)
-                .ok();
-
+            views::badge::draw(display, text, filled).ok();
             display.flush_rows(20, 40).ok();
         }
     }

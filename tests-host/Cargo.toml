@@ -39,5 +39,9 @@ name = "eeprom"
 path = "tests/eeprom.rs"
 
 [[test]]
-name = "gig_mode"
-path = "tests/gig_mode.rs"
+name = "cm5"
+path = "tests/cm5.rs"
+
+[[test]]
+name = "badge"
+path = "tests/badge.rs"

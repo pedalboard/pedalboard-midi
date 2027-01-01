@@ -48,23 +48,25 @@ mod app {
     use rp2040_hal::{
         adc::{Adc, AdcPin},
         clocks::init_clocks_and_plls,
+        dma::DMAExt,
         fugit::{HertzU32, RateExtU32},
         gpio::{
             bank0::{
                 Gpio0, Gpio1, Gpio10, Gpio11, Gpio16, Gpio17, Gpio18, Gpio19, Gpio2, Gpio20,
-                Gpio21, Gpio24, Gpio25, Gpio3, Gpio4, Gpio5, Gpio6, Gpio7,
+                Gpio21, Gpio24, Gpio25, Gpio3, Gpio4, Gpio5, Gpio6, Gpio7, Gpio9,
             },
             FunctionI2C, FunctionSio, FunctionUart, Pin, Pins, PullDown, PullUp, SioInput,
             SioOutput,
         },
         i2c::I2C,
-        pac::{I2C0, UART0},
+        pac::{I2C0, UART0, UART1},
         pio::PIOExt,
+        typelevel::{OptionTNone, OptionTSome},
         uart::{DataBits, Reader, StopBits, UartConfig, UartPeripheral, Writer},
         usb::UsbBus,
         Clock, Sio, Watchdog,
     };
-    use smart_leds::{brightness, SmartLedsWrite};
+    use smart_leds::brightness;
     use usb_device::{
         class_prelude::UsbBusAllocator,
         device::{StringDescriptors, UsbDeviceBuilder, UsbVidPid},
@@ -72,12 +74,20 @@ mod app {
     };
     use usbd_midi::{CableNumber, UsbMidiClass, UsbMidiEventPacket, UsbMidiPacketReader};
 
-    use ws2812_pio::Ws2812Direct;
-
     type MidiUartPins = (
         Pin<Gpio0, FunctionUart, PullDown>,
         Pin<Gpio1, FunctionUart, PullDown>,
     );
+    /// Receives only: an adapter on J16 may drive the other line.
+    type Cm5Console = Reader<
+        UART1,
+        rp2040_hal::uart::Pins<
+            OptionTNone,
+            OptionTSome<Pin<Gpio9, FunctionUart, PullUp>>,
+            OptionTNone,
+            OptionTNone,
+        >,
+    >;
     type MidiOut = embedded_midi::MidiOut<Writer<UART0, MidiUartPins>>;
     type MidiIn = embedded_midi::MidiIn<Reader<UART0, MidiUartPins>>;
 
@@ -87,12 +97,6 @@ mod app {
             Pin<Gpio24, FunctionI2C, PullUp>,
             Pin<Gpio25, FunctionI2C, PullUp>,
         ),
-    >;
-
-    type LedPio = Ws2812Direct<
-        rp2040_hal::pac::PIO0,
-        rp2040_hal::pio::SM0,
-        Pin<Gpio11, rp2040_hal::gpio::FunctionPio0, PullDown>,
     >;
 
     type DigInPin<P> = Pin<P, FunctionSio<SioInput>, PullUp>;
@@ -128,8 +132,9 @@ mod app {
     struct Local {
         uart_midi_out: MidiOut,
         uart_midi_in: MidiIn,
+        cm5_console: Cm5Console,
         inputs: InputPins,
-        led_spi: LedPio,
+        led_strip: crate::hmi::led_strip::LedStrip,
         displays: crate::hmi::display::Displays<
             AtomicDevice<'static, I2CBus>,
             AtomicDevice<'static, I2CBus>,
@@ -156,13 +161,17 @@ mod app {
     const TRIGGER_CAPACITY: usize = 8;
     const SYSTEM_STATUS_CAPACITY: usize = 1;
     const CONFIG_DISPLAY_CAPACITY: usize = 8;
-    /// Set by the A+F combo and by the bridge, shown by the display task.
-    static GIG_MODE: pedalboard_midi::gig_mode::GigMode = pedalboard_midi::gig_mode::GigMode::new();
+    static CM5: pedalboard_midi::cm5::Cm5 = pedalboard_midi::cm5::Cm5::new();
+
+    fn now_ms() -> u32 {
+        (Mono::now().ticks() / 1_000) as u32
+    }
 
     #[init(local = [
         usb_bus: MaybeUninit<usb_device::bus::UsbBusAllocator<UsbBus>> = MaybeUninit::uninit(),
         i2c_bus: MaybeUninit<AtomicCell<I2CBus>> = MaybeUninit::uninit(),
-        adc: MaybeUninit<rp2040_hal::adc::Adc> = MaybeUninit::uninit()
+        adc: MaybeUninit<rp2040_hal::adc::Adc> = MaybeUninit::uninit(),
+        led_frame: crate::hmi::led_strip::Frame = [0; pedalboard_midi::leds::LED_OUTPUTS]
     ])]
     fn init(ctx: init::Context) -> (Shared, Local) {
         // Check if we recovered from a crash (must be before any RAM init)
@@ -252,6 +261,24 @@ mod app {
         let uart_midi_out = MidiOut::new(tx);
         let uart_midi_in = MidiIn::new(rx);
 
+        // Serial console of the CM5 (through JP1 and JP2). The pull-ups keep both lines
+        // stable, also without a CM5. GPIO 8 must stay an input.
+        let _cm5_rx = pins.gpio8.into_pull_up_input();
+        let console_pins = rp2040_hal::uart::Pins::default().rx(pins
+            .gpio9
+            .into_pull_type::<PullUp>()
+            .into_function::<FunctionUart>());
+        let console_conf = UartConfig::new(
+            HertzU32::from_raw(115_200),
+            DataBits::Eight,
+            None,
+            StopBits::One,
+        );
+        let (cm5_console, _) = UartPeripheral::new(ctx.device.UART1, console_pins, &mut resets)
+            .enable(console_conf, clocks.peripheral_clock.freq())
+            .unwrap()
+            .split();
+
         // input pins
         let vol = Rotary::new(
             pins.gpio16.into_pull_up_input(),
@@ -286,7 +313,15 @@ mod app {
         let led_pin: Pin<Gpio11, rp2040_hal::gpio::FunctionPio0, PullDown> =
             pins.gpio11.into_function();
         let (mut pio0, sm0, _, _, _) = ctx.device.PIO0.split(&mut resets);
-        let led_spi = Ws2812Direct::new(led_pin, &mut pio0, sm0, clocks.peripheral_clock.freq());
+        let dma = ctx.device.DMA.split(&mut resets);
+        let led_strip = crate::hmi::led_strip::LedStrip::new(
+            led_pin,
+            &mut pio0,
+            sm0,
+            dma.ch0,
+            ctx.local.led_frame,
+            clocks.system_clock.freq().to_Hz(),
+        );
 
         // Configure I²C for OLED display
         // First check if the bus is healthy (SDA not stuck low)
@@ -402,8 +437,9 @@ mod app {
             Local {
                 uart_midi_out,
                 uart_midi_in,
+                cm5_console,
                 inputs,
-                led_spi,
+                led_strip,
                 displays,
                 debug_led,
                 led_sender_usb: led_sender,
@@ -706,10 +742,8 @@ mod app {
                     }
                 }
                 if combo.poll(now_ms) {
-                    let gig_active = !GIG_MODE.is_active();
-                    GIG_MODE.set(gig_active);
-                    let sysex = pedalboard_midi::gig_mode::message(gig_active);
-                    info!("Gig combo fired: gig_active={}", gig_active);
+                    let sysex = CM5.request_other_mode(now_ms);
+                    info!("Gig combo fired: requesting gig={}", sysex[3]);
                     for chunk in sysex.chunks(3) {
                         if let Ok(packet) =
                             UsbMidiEventPacket::try_from_payload_bytes(CableNumber::Cable0, chunk)
@@ -1055,8 +1089,8 @@ mod app {
                     if packet.is_sysex_end() {
                         debug!("SysEx IN  message: {:?}", sysex_receive_buffer);
 
-                        // The bridge tells the mode of the CM5
-                        if GIG_MODE.handle_sysex(sysex_receive_buffer.as_ref()) {
+                        // Status from the bridge on the CM5
+                        if CM5.handle_sysex(sysex_receive_buffer.as_ref(), now_ms()) {
                             sysex_receive_buffer.clear();
                             continue;
                         }
@@ -1443,7 +1477,7 @@ mod app {
         }
     }
 
-    #[task(priority = 2, local = [led_spi, leds: pedalboard_midi::leds::Leds = pedalboard_midi::leds::Leds::new()])]
+    #[task(priority = 2, local = [led_strip, leds: pedalboard_midi::leds::Leds = pedalboard_midi::leds::Leds::new()])]
     async fn led_out(
         ctx: led_out::Context,
         mut receiver: Receiver<'static, LedEvent, LED_CAPACITY>,
@@ -1462,16 +1496,15 @@ mod app {
             // Render and write
             let data = leds.render();
             ctx.local
-                .led_spi
-                .write(brightness(data.iter().cloned(), 128))
-                .unwrap();
+                .led_strip
+                .write(brightness(data.iter().cloned(), 128));
 
             // 50Hz frame rate = 20ms
             Mono::delay(20.millis()).await;
         }
     }
 
-    #[task(local = [displays], shared = [active_preset, pe_config, button_active])]
+    #[task(local = [displays, cm5_console], shared = [active_preset, pe_config, button_active])]
     async fn display_out(
         mut ctx: display_out::Context,
         mut receiver: Receiver<'static, [u8; 3], DISPLAY_LOG_CAPACITY>,
@@ -1485,7 +1518,7 @@ mod app {
     ) {
         use crate::hmi::display::DisplayLocation;
         use heapless::String;
-        use pedalboard_midi::views::performance::PresetMeta;
+        use pedalboard_midi::{cm5::Badge, views::performance::PresetMeta};
 
         let displays = ctx.local.displays;
         displays.splash_screen();
@@ -1518,6 +1551,7 @@ mod app {
         const DEBUG_MODE_TIMEOUT: u8 = 25; // 25 * 200ms = 5 seconds
         let mut config_mode_active = false;
         let mut gig_mode = false;
+        let mut shown_badge = Badge::None;
 
         loop {
             let mut show_overlay = false;
@@ -1531,11 +1565,26 @@ mod app {
                 }
             }
 
-            // Gig mode changed, here or on the CM5.
-            if gig_mode != GIG_MODE.is_active() {
-                gig_mode = !gig_mode;
-                displays.draw_gig_confirm(gig_mode);
-                overlay_ticks = 5; // hold confirm for ~1s then redraw with or without badge
+            // Listen to the console of the CM5. The FIFO keeps the first 32 characters.
+            let mut console = [0u8; 32];
+            match ctx.local.cm5_console.read_raw(&mut console) {
+                Ok(len) => CM5.handle_console(&console[..len], now_ms()),
+                // Text before an error, e.g. an overflow of the FIFO, still counts.
+                Err(nb::Error::Other(e)) => CM5.handle_console(e.discarded, now_ms()),
+                Err(nb::Error::WouldBlock) => {}
+            }
+            let badge = CM5.badge(now_ms());
+
+            // Gig mode changed on the CM5. Config mode keeps its screen.
+            if !config_mode_active {
+                if gig_mode != CM5.is_gig() {
+                    gig_mode = !gig_mode;
+                    displays.draw_mode_change(if gig_mode { "GIG\nMODE" } else { "STUDIO" });
+                    overlay_ticks = OVERLAY_DURATION;
+                } else if CM5.take_failed_request() {
+                    displays.draw_mode_change("NO CM5");
+                    overlay_ticks = OVERLAY_DURATION;
+                }
             }
 
             // Config mode display events.
@@ -1583,8 +1632,8 @@ mod app {
                         // Restore normal performance view.
                         let idx = (current_preset as usize) % presets.len();
                         displays.draw_performance(&presets[idx]);
-                        if gig_mode {
-                            displays.draw_gig_badge();
+                        if badge != Badge::None {
+                            displays.draw_status_badge(badge);
                         }
                     }
                 }
@@ -1608,8 +1657,8 @@ mod app {
                 debug_mode = false;
                 let idx = (current_preset as usize) % presets.len();
                 displays.draw_performance(&presets[idx]);
-                if gig_mode {
-                    displays.draw_gig_badge();
+                if badge != Badge::None {
+                    displays.draw_status_badge(badge);
                 }
             }
             // Timeout: recover if ConnectionClose was never received
@@ -1619,8 +1668,8 @@ mod app {
                     debug_mode = false;
                     let idx = (current_preset as usize) % presets.len();
                     displays.draw_performance(&presets[idx]);
-                    if gig_mode {
-                        displays.draw_gig_badge();
+                    if badge != Badge::None {
+                        displays.draw_status_badge(badge);
                     }
                 }
             }
@@ -1685,8 +1734,8 @@ mod app {
                         forward,
                     );
                     displays.draw_performance_right(&presets[idx]);
-                    if gig_mode {
-                        displays.draw_gig_badge();
+                    if badge != Badge::None {
+                        displays.draw_status_badge(badge);
                     }
                     overlay_ticks = OVERLAY_DURATION;
                     show_overlay = true;
@@ -1698,12 +1747,15 @@ mod app {
             } else if config_changed && !debug_mode {
                 debug!("DISP: config_changed → full redraw");
                 displays.draw_performance(&presets[idx]);
-                if gig_mode {
-                    displays.draw_gig_badge();
+                if badge != Badge::None {
+                    displays.draw_status_badge(badge);
                 }
             } else if any_changed && !debug_mode && overlay_ticks == 0 {
                 debug!("DISP: active_changed partial");
                 displays.draw_performance_partial(&presets[idx], buttons_changed);
+                if badge != Badge::None {
+                    displays.draw_status_badge(badge);
+                }
             }
 
             // PE display events (direct from action layer, no MIDI round-trip)
@@ -1896,6 +1948,12 @@ mod app {
                 }
             }
 
+            // The overlay covers the badge. It's drawn again when the overlay disappears.
+            if badge != shown_badge && overlay_ticks == 0 && !debug_mode {
+                displays.draw_status_badge(badge);
+                shown_badge = badge;
+            }
+
             if debug_mode {
                 displays.draw_midi_log(&midi_log);
             } else if !show_overlay && overlay_ticks > 0 {
@@ -1908,8 +1966,8 @@ mod app {
                         presets[idx].button_active = *ba;
                     });
                     displays.draw_performance(&presets[idx]);
-                    if gig_mode {
-                        displays.draw_gig_badge();
+                    if badge != Badge::None {
+                        displays.draw_status_badge(badge);
                     }
                 }
             }

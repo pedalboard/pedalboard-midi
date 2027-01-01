@@ -131,3 +131,24 @@ PE presets and global config share the `persist` task and `ConfigStore` with sep
 | Total RP2040 RAM | 264KB | — |
 
 The `Config` struct lives in a shared RTIC resource protected by a critical-section lock. Presets are deserialized at boot and kept in RAM for zero-latency access during performance.
+
+## CM5 status
+
+The bridge on the CM5 sends its status every second and on every change. The controller only shows it and never changes the mode by itself: A+F sends a request, and the display follows the answer.
+
+| Message | Direction | Meaning |
+|---|---|---|
+| `F0 7D 01 <mode> F7` | to the CM5 | Request a mode: 0 studio, 1 gig |
+| `F0 7D 02 <mode> <health> F7` | from the CM5 | Status. Health: 0 busy, 1 ready, 2 ready and safe to cut the power, 3 rig not loaded |
+
+| Badge next to button D | Meaning |
+|---|---|
+| none | Studio mode, all OK, or no CM5 |
+| `GIG` filled | Gig mode, the power can be cut |
+| `GIG` outlined | Gig mode, but the disk is still writable |
+| `...` | The CM5 is starting or changing the mode |
+| `!` | Rig not loaded, or no status for 5 seconds |
+
+Before the first status, text on the CM5's serial console (UART1, GPIO 9, 115200 baud) shows that a CM5 is starting. If no status follows within 30 seconds, the badge changes to `!`. GPIO 8 stays an input, because an adapter on J16 may drive that line.
+
+Without a CM5, no message and no text arrive, so no badge is shown. A+F then shows `NO CM5`.
