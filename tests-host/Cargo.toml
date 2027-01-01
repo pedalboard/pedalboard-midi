@@ -37,3 +37,7 @@ path = "tests/combo.rs"
 [[test]]
 name = "eeprom"
 path = "tests/eeprom.rs"
+
+[[test]]
+name = "gig_mode"
+path = "tests/gig_mode.rs"

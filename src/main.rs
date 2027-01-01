@@ -156,7 +156,8 @@ mod app {
     const TRIGGER_CAPACITY: usize = 8;
     const SYSTEM_STATUS_CAPACITY: usize = 1;
     const CONFIG_DISPLAY_CAPACITY: usize = 8;
-    const GIG_MODE_CAPACITY: usize = 2;
+    /// Set by the A+F combo and by the bridge, shown by the display task.
+    static GIG_MODE: pedalboard_midi::gig_mode::GigMode = pedalboard_midi::gig_mode::GigMode::new();
 
     #[init(local = [
         usb_bus: MaybeUninit<usb_device::bus::UsbBusAllocator<UsbBus>> = MaybeUninit::uninit(),
@@ -354,8 +355,6 @@ mod app {
             pedalboard_midi::config_mode::ConfigDisplayEvent,
             CONFIG_DISPLAY_CAPACITY
         );
-        let (gig_mode_sender, gig_mode_receiver) =
-            make_channel!(pedalboard_midi::pe_handler::GigModeEvent, GIG_MODE_CAPACITY);
 
         blink::spawn().unwrap();
         led_out::spawn(led_receiver).unwrap();
@@ -366,7 +365,6 @@ mod app {
             led_sender.clone(),
             persist_sender.clone(),
             config_display_sender,
-            gig_mode_sender,
         )
         .unwrap();
         display_out::spawn(
@@ -374,7 +372,6 @@ mod app {
             display_event_receiver,
             system_status_receiver,
             config_display_receiver,
-            gig_mode_receiver,
         )
         .unwrap();
         persist::spawn(persist_receiver, system_status_sender).unwrap();
@@ -454,11 +451,6 @@ mod app {
             pedalboard_midi::config_mode::ConfigDisplayEvent,
             CONFIG_DISPLAY_CAPACITY,
         >,
-        mut gig_mode_sender: Sender<
-            'static,
-            pedalboard_midi::pe_handler::GigModeEvent,
-            GIG_MODE_CAPACITY,
-        >,
     ) {
         let eeprom = *ctx.shared.eeprom;
         let inputs = ctx.local.inputs;
@@ -522,7 +514,6 @@ mod app {
 
         // Gig mode combo: A + F held for 3 seconds toggles gig mode.
         let mut combo = pedalboard_midi::combo::ComboDetector::new(3_000);
-        let mut gig_active = false;
 
         loop {
             // One-shot LED init: render LEDs once config is loaded from flash.
@@ -715,12 +706,9 @@ mod app {
                     }
                 }
                 if combo.poll(now_ms) {
-                    gig_active = !gig_active;
-                    let sysex: [u8; 5] = if gig_active {
-                        [0xF0, 0x7D, 0x01, 0x01, 0xF7]
-                    } else {
-                        [0xF0, 0x7D, 0x01, 0x00, 0xF7]
-                    };
+                    let gig_active = !GIG_MODE.is_active();
+                    GIG_MODE.set(gig_active);
+                    let sysex = pedalboard_midi::gig_mode::message(gig_active);
                     info!("Gig combo fired: gig_active={}", gig_active);
                     for chunk in sysex.chunks(3) {
                         if let Ok(packet) =
@@ -729,13 +717,6 @@ mod app {
                             sender.try_send(packet).ok();
                         }
                     }
-                    gig_mode_sender
-                        .try_send(if gig_active {
-                            pedalboard_midi::pe_handler::GigModeEvent::Entered
-                        } else {
-                            pedalboard_midi::pe_handler::GigModeEvent::Exited
-                        })
-                        .ok();
                 }
             } // end combo detection
 
@@ -1073,6 +1054,12 @@ mod app {
                 Ok(_) => {
                     if packet.is_sysex_end() {
                         debug!("SysEx IN  message: {:?}", sysex_receive_buffer);
+
+                        // The bridge tells the mode of the CM5
+                        if GIG_MODE.handle_sysex(sysex_receive_buffer.as_ref()) {
+                            sysex_receive_buffer.clear();
+                            continue;
+                        }
 
                         // Handle MIDI-CI Property Exchange messages
                         if let Some(result) =
@@ -1495,11 +1482,6 @@ mod app {
             pedalboard_midi::config_mode::ConfigDisplayEvent,
             CONFIG_DISPLAY_CAPACITY,
         >,
-        mut gig_mode_receiver: Receiver<
-            'static,
-            pedalboard_midi::pe_handler::GigModeEvent,
-            GIG_MODE_CAPACITY,
-        >,
     ) {
         use crate::hmi::display::DisplayLocation;
         use heapless::String;
@@ -1549,21 +1531,11 @@ mod app {
                 }
             }
 
-            // Gig mode events.
-            while let Ok(evt) = gig_mode_receiver.try_recv() {
-                use pedalboard_midi::pe_handler::GigModeEvent;
-                match evt {
-                    GigModeEvent::Entered => {
-                        gig_mode = true;
-                        displays.draw_gig_confirm(true);
-                        overlay_ticks = 5; // hold confirm for ~1s then redraw with badge
-                    }
-                    GigModeEvent::Exited => {
-                        gig_mode = false;
-                        displays.draw_gig_confirm(false);
-                        overlay_ticks = 5; // hold confirm for ~1s then redraw without badge
-                    }
-                }
+            // Gig mode changed, here or on the CM5.
+            if gig_mode != GIG_MODE.is_active() {
+                gig_mode = !gig_mode;
+                displays.draw_gig_confirm(gig_mode);
+                overlay_ticks = 5; // hold confirm for ~1s then redraw with or without badge
             }
 
             // Config mode display events.
