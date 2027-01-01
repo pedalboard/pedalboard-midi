@@ -6,7 +6,7 @@ mod events;
 #[path = "../../src/config_mode.rs"]
 mod config_mode;
 
-use config_mode::{ButtonAction, ConfigContext, ConfigDisplayEvent, ConfigMode};
+use config_mode::{ButtonAction, ConfigContext, ConfigDisplayEvent, ConfigMode, InputGate};
 use events::{Edge, InputEvent, Pulse};
 
 fn test_context() -> ConfigContext<'static> {
@@ -34,6 +34,7 @@ fn test_context() -> ConfigContext<'static> {
         firmware_version: "0.2.0",
         git_hash: "abc1234",
         preset_count: 5,
+        active_preset: 2,
         din_enabled: true,
         midi_clock: false,
         bpm: 120,
@@ -232,4 +233,157 @@ fn info_screen_on_entry() {
     let result = cm.process_events(&[], 1000, &ctx);
 
     assert!(result.iter().any(|e| matches!(e, ConfigDisplayEvent::Info(info) if info.preset_count == 5)));
+}
+
+const VOL_DOWN: InputEvent = InputEvent::VolButton(Edge::Activate);
+const VOL_UP: InputEvent = InputEvent::VolButton(Edge::Deactivate);
+const GAIN_DOWN: InputEvent = InputEvent::GainButton(Edge::Activate);
+const GAIN_UP: InputEvent = InputEvent::GainButton(Edge::Deactivate);
+
+/// Config mode at 1100 ms, with all buttons released.
+fn in_config_mode() -> ConfigMode {
+    let mut cm = ConfigMode::new();
+    let ctx = test_context();
+    cm.process_events(&[VOL_DOWN, GAIN_DOWN], 0, &ctx);
+    cm.process_events(&[], 1000, &ctx);
+    cm.process_events(&[GAIN_UP], 1050, &ctx);
+    cm.process_events(&[VOL_UP], 1100, &ctx);
+    assert!(cm.is_active());
+    cm
+}
+
+fn in_viewer() -> ConfigMode {
+    let mut cm = in_config_mode();
+    cm.process_events(&[VOL_DOWN], 2000, &test_context());
+    cm.process_events(&[VOL_UP], 2100, &test_context());
+    cm
+}
+
+#[test]
+fn entering_config_mode_does_not_open_the_viewer() {
+    assert_eq!(in_config_mode().viewed_preset(), None);
+}
+
+#[test]
+fn short_press_opens_the_viewer_at_the_active_preset_and_closes_it() {
+    let mut cm = in_viewer();
+    assert_eq!(cm.viewed_preset(), Some(2));
+    cm.process_events(&[VOL_DOWN], 3000, &test_context());
+    cm.process_events(&[VOL_UP], 3100, &test_context());
+    assert_eq!(cm.viewed_preset(), None);
+    assert!(cm.is_active());
+}
+
+#[test]
+fn viewer_opens_only_in_config_mode() {
+    let mut cm = ConfigMode::new();
+    cm.process_events(&[VOL_DOWN], 0, &test_context());
+    cm.process_events(&[VOL_UP], 100, &test_context());
+    assert_eq!(cm.viewed_preset(), None);
+}
+
+#[test]
+fn long_press_and_press_with_gain_do_not_open_the_viewer() {
+    let mut cm = in_config_mode();
+    cm.process_events(&[VOL_DOWN], 2000, &test_context());
+    cm.process_events(&[VOL_UP], 3000, &test_context());
+    assert_eq!(cm.viewed_preset(), None);
+
+    cm.process_events(&[VOL_DOWN], 4000, &test_context());
+    cm.process_events(&[GAIN_DOWN], 4050, &test_context());
+    cm.process_events(&[GAIN_UP], 4100, &test_context());
+    cm.process_events(&[VOL_UP], 4150, &test_context());
+    assert_eq!(cm.viewed_preset(), None);
+
+    cm.process_events(&[GAIN_DOWN], 5000, &test_context());
+    cm.process_events(&[VOL_DOWN], 5050, &test_context());
+    cm.process_events(&[VOL_UP], 5100, &test_context());
+    assert_eq!(cm.viewed_preset(), None);
+}
+
+#[test]
+fn vol_scrolls_and_stops_at_both_ends() {
+    let mut cm = in_viewer();
+    let ctx = test_context();
+    for expected in [3, 4, 4, 4] {
+        let shown = cm.process_events(&[InputEvent::Vol(Pulse::Clockwise)], 2200, &ctx);
+        assert!(shown.is_empty());
+        assert_eq!(cm.viewed_preset(), Some(expected));
+    }
+    for expected in [3, 2, 1, 0, 0, 0] {
+        cm.process_events(&[InputEvent::Vol(Pulse::CounterClockwise)], 2300, &ctx);
+        assert_eq!(cm.viewed_preset(), Some(expected));
+    }
+    cm.process_events(&[InputEvent::Gain(Pulse::Clockwise)], 2400, &ctx);
+    assert_eq!(cm.viewed_preset(), Some(0));
+}
+
+#[test]
+fn viewer_works_without_presets() {
+    let ctx = ConfigContext {
+        preset_count: 0,
+        active_preset: 0,
+        ..test_context()
+    };
+    let mut cm = in_viewer();
+    cm.process_events(&[InputEvent::Vol(Pulse::Clockwise)], 2200, &ctx);
+    assert_eq!(cm.viewed_preset(), Some(0));
+}
+
+#[test]
+fn controls_show_no_diagnostics_in_the_viewer() {
+    let mut cm = in_viewer();
+    let events = [
+        InputEvent::ButtonA(Edge::Activate),
+        InputEvent::ExpressionPedal1(2048),
+    ];
+    assert!(cm.process_events(&events, 2200, &test_context()).is_empty());
+}
+
+#[test]
+fn leaving_config_mode_closes_the_viewer() {
+    let mut cm = in_viewer();
+    let ctx = test_context();
+    cm.process_events(&[VOL_DOWN, GAIN_DOWN], 3000, &ctx);
+    assert_eq!(cm.viewed_preset(), Some(2));
+    cm.process_events(&[], 4000, &ctx);
+    assert!(!cm.is_active());
+    assert_eq!(cm.viewed_preset(), None);
+    cm.process_events(&[VOL_UP, GAIN_UP], 4100, &ctx);
+    assert_eq!(cm.viewed_preset(), None);
+}
+
+fn filter(gate: &mut InputGate, blocked: bool, events: &[InputEvent]) -> Vec<InputEvent> {
+    let events = heapless::Vec::<InputEvent, 14>::from_slice(events).unwrap();
+    gate.filter(blocked, &events).to_vec()
+}
+
+#[test]
+fn gate_blocks_all_controls_in_the_viewer() {
+    let events = [
+        InputEvent::ButtonA(Edge::Activate),
+        InputEvent::ButtonA(Edge::Deactivate),
+        InputEvent::ButtonF(Edge::Activate),
+        InputEvent::Vol(Pulse::Clockwise),
+        InputEvent::Gain(Pulse::CounterClockwise),
+        InputEvent::ExpressionPedal1(1),
+        InputEvent::ExpressionPedal2(2),
+    ];
+    assert_eq!(filter(&mut InputGate::default(), true, &events), []);
+    assert_eq!(filter(&mut InputGate::default(), false, &events), events);
+}
+
+#[test]
+fn gate_keeps_press_and_release_together() {
+    let down = [InputEvent::ButtonB(Edge::Activate)];
+    let up = [InputEvent::ButtonB(Edge::Deactivate)];
+    // Held while the viewer opens: the release still ends what the press started.
+    let mut gate = InputGate::default();
+    assert_eq!(filter(&mut gate, false, &down), down);
+    assert_eq!(filter(&mut gate, true, &up), up);
+    // Held while the viewer closes: there was no press, so no release either.
+    assert_eq!(filter(&mut gate, true, &down), []);
+    assert_eq!(filter(&mut gate, false, &up), []);
+    assert_eq!(filter(&mut gate, false, &down), down);
+    assert_eq!(filter(&mut gate, false, &up), up);
 }

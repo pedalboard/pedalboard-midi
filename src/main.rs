@@ -115,6 +115,8 @@ mod app {
         usb_midi: UsbMidiClass<'static, UsbBus>,
         usb_dev: usb_device::device::UsbDevice<'static, UsbBus>,
         active_preset: u8,
+        /// The preset shown in the preset viewer, `None` while it is closed.
+        viewed_preset: Option<u8>,
         pe_config: midi_controller::config::Config,
         global_config: midi_controller::config::GlobalConfig,
         state_store: midi_controller::state::PresetStateStore,
@@ -409,6 +411,7 @@ mod app {
                 usb_midi,
                 usb_dev,
                 active_preset: restored_active,
+                viewed_preset: None,
                 pe_config,
                 global_config: midi_controller::config::GlobalConfig::default(),
                 state_store: restored_state,
@@ -453,7 +456,7 @@ mod app {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[task(priority = 2, local = [inputs, uart_midi_out, din_thru_receiver, trigger_receiver], shared = [active_preset, pe_config, global_config, state_store, button_active, pending_display, &eeprom])]
+    #[task(priority = 2, local = [inputs, uart_midi_out, din_thru_receiver, trigger_receiver], shared = [active_preset, viewed_preset, pe_config, global_config, state_store, button_active, pending_display, &eeprom])]
     async fn poll_input(
         mut ctx: poll_input::Context,
         mut sender: Sender<'static, UsbMidiEventPacket, USB_OUT_CAPACITY>,
@@ -528,6 +531,7 @@ mod app {
         }
 
         let mut config_mode = pedalboard_midi::config_mode::ConfigMode::new();
+        let mut input_gate = pedalboard_midi::config_mode::InputGate::default();
         let mut leds_initialized = false;
 
         // Gig mode combo: A + F held for 3 seconds toggles gig mode.
@@ -710,11 +714,14 @@ mod app {
                 events.push(*e).ok();
             }
 
+            // The preset viewer shows presets and must not send or change anything.
+            let pe_events = input_gate.filter(config_mode.viewed_preset().is_some(), &events);
+
             // A+F combo detection: both held for 3 seconds → toggle gig mode.
             {
                 use pedalboard_midi::events::{Edge, InputEvent};
                 let now_ms = (Mono::now().ticks() / 1_000) as u32;
-                for e in events.iter() {
+                for e in pe_events.iter() {
                     match e {
                         InputEvent::ButtonA(Edge::Activate) => combo.update_a(true, now_ms),
                         InputEvent::ButtonA(Edge::Deactivate) => combo.update_a(false, now_ms),
@@ -810,6 +817,7 @@ mod app {
                         firmware_version: env!("CARGO_PKG_VERSION"),
                         git_hash: env!("GIT_HASH"),
                         preset_count,
+                        active_preset: pidx as u8,
                         din_enabled: din_enabled_cfg,
                         midi_clock: midi_clock_cfg,
                         bpm: bpm_cfg,
@@ -826,6 +834,8 @@ mod app {
                     for evt in config_events {
                         config_display_sender.try_send(evt).ok();
                     }
+                    let viewed = config_mode.viewed_preset();
+                    ctx.shared.viewed_preset.lock(|v| *v = viewed);
                 }
                 config_mode.is_active()
             };
@@ -844,13 +854,13 @@ mod app {
             let mut preset_idx = ctx.shared.active_preset.lock(|p| *p);
 
             // Process events through PE handler
-            let need_tick = !events.is_empty() || pe.any_active();
+            let need_tick = !pe_events.is_empty() || pe.any_active();
             if need_tick {
                 let now_ms = (Mono::now().ticks() / 1_000) as u32;
                 let result = ctx
                     .shared
                     .pe_config
-                    .lock(|cfg| pe.handle_events(cfg, &events, now_ms));
+                    .lock(|cfg| pe.handle_events(cfg, &pe_events, now_ms));
                 for step in &result.midi {
                     pe_midi_steps.push(step.clone()).ok();
                 }
@@ -1490,7 +1500,7 @@ mod app {
         }
     }
 
-    #[task(local = [displays, cm5_console], shared = [active_preset, pe_config, button_active, pending_display])]
+    #[task(local = [displays, cm5_console], shared = [active_preset, viewed_preset, pe_config, button_active, pending_display])]
     async fn display_out(
         mut ctx: display_out::Context,
         mut receiver: Receiver<'static, [u8; 3], DISPLAY_LOG_CAPACITY>,
@@ -1503,7 +1513,7 @@ mod app {
     ) {
         use crate::hmi::display::DisplayLocation;
         use heapless::String;
-        use pedalboard_midi::{cm5::Badge, views::performance::PresetMeta};
+        use pedalboard_midi::{cm5::Badge, preset_viewer::Screens, views::performance::PresetMeta};
 
         let displays = ctx.local.displays;
         displays.splash_screen();
@@ -1535,6 +1545,9 @@ mod app {
         let mut debug_mode_ticks: u8 = 0;
         const DEBUG_MODE_TIMEOUT: u8 = 25; // 25 * 200ms = 5 seconds
         let mut config_mode_active = false;
+        let mut config_info = None;
+        // The screens of the preset viewer, `None` while it is closed.
+        let mut viewer: Option<Screens> = None;
         let mut gig_mode = false;
         let mut shown_badge = Badge::None;
         // Labels of the overlays that are shown, left and right.
@@ -1580,7 +1593,15 @@ mod app {
             // Config mode display events.
             while let Ok(evt) = config_display_receiver.try_recv() {
                 use pedalboard_midi::config_mode::ConfigDisplayEvent;
+                let viewing = ctx.shared.viewed_preset.lock(|v| v.is_some());
                 match &evt {
+                    // The preset viewer keeps its screens.
+                    ConfigDisplayEvent::MidiIn { data, len } if viewing => {
+                        midi_log.push_midi('<', data, *len);
+                    }
+                    ConfigDisplayEvent::MidiOut { data, len } if viewing => {
+                        midi_log.push_midi('>', data, *len);
+                    }
                     ConfigDisplayEvent::Entered => {
                         config_mode_active = true;
                         displays.draw_config_entered();
@@ -1588,6 +1609,7 @@ mod app {
                     }
                     ConfigDisplayEvent::Info(info) => {
                         displays.draw_config_info(info);
+                        config_info = Some(info.clone());
                     }
                     ConfigDisplayEvent::ButtonPress { button, detail } => {
                         displays.draw_config_button_press(button, detail.as_str());
@@ -1619,6 +1641,7 @@ mod app {
                     }
                     ConfigDisplayEvent::Exited => {
                         config_mode_active = false;
+                        viewer = None;
                         // Restore normal performance view.
                         let idx = (current_preset as usize) % presets.len();
                         displays.draw_performance(&presets[idx]);
@@ -1631,6 +1654,32 @@ mod app {
 
             // Skip normal display updates while in config mode.
             if config_mode_active {
+                let viewed = ctx.shared.viewed_preset.lock(|v| *v);
+                let active = ctx.shared.active_preset.lock(|p| *p);
+                let screens = viewed.map(|viewed| {
+                    ctx.shared
+                        .pe_config
+                        .lock(|cfg| Screens::new(cfg, viewed, active))
+                });
+                match (&screens, &viewer) {
+                    (Some(new), old) => {
+                        if old.as_ref().map(|s| &s.list) != Some(&new.list) {
+                            displays.draw_config_page_left(&new.list);
+                        }
+                        if old.as_ref().map(|s| &s.details) != Some(&new.details) {
+                            displays.draw_config_page_right(&new.details);
+                        }
+                    }
+                    (None, Some(_)) => {
+                        // Back to the diagnostics.
+                        if let Some(info) = config_info.as_mut() {
+                            info.display_errors = DISPLAY_ERRORS.count();
+                            displays.draw_config_info(info);
+                        }
+                    }
+                    (None, None) => {}
+                }
+                viewer = screens;
                 Mono::delay(200.millis()).await;
                 continue;
             }

@@ -50,6 +50,7 @@ pub mod pe_handler;
 pub mod pe_sysex;
 pub mod pending_display;
 pub mod persist;
+pub mod preset_viewer;
 pub mod screen;
 #[cfg(target_arch = "arm")]
 pub mod storage;

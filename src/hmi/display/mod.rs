@@ -385,6 +385,22 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
         }
     }
 
+    pub fn draw_config_page_left(&mut self, text: &str) {
+        if let Some(display) = self.display_l.ready() {
+            display.clear(Gray4::BLACK).ok();
+            pedalboard_midi::views::config_mode::draw_page(display, text).ok();
+            display.flush().ok();
+        }
+    }
+
+    pub fn draw_config_page_right(&mut self, text: &str) {
+        if let Some(display) = self.display_r.ready() {
+            display.clear(Gray4::BLACK).ok();
+            pedalboard_midi::views::config_mode::draw_page(display, text).ok();
+            display.flush().ok();
+        }
+    }
+
     pub fn draw_config_button_press(&mut self, button: &str, detail: &str) {
         use pedalboard_midi::views::config_mode;
         if let Some(display) = self.display_l.ready() {

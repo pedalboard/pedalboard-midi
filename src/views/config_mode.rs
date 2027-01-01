@@ -6,6 +6,7 @@ use embedded_graphics::{
     pixelcolor::Gray4,
     prelude::*,
     primitives::Rectangle,
+    text::{Baseline, Text},
 };
 use embedded_text::{
     alignment::{HorizontalAlignment, VerticalAlignment},
@@ -40,7 +41,7 @@ pub fn draw_info_left<D: DrawTarget<Color = Gray4>>(
         .alignment(HorizontalAlignment::Left)
         .build();
 
-    let mut buf: String<128> = String::new();
+    let mut buf: String<160> = String::new();
     writeln!(buf, "Firmware:").ok();
     writeln!(buf, "  {}", info.firmware_version).ok();
     writeln!(buf, "  {}", info.git_hash).ok();
@@ -49,6 +50,7 @@ pub fn draw_info_left<D: DrawTarget<Color = Gray4>>(
     writeln!(buf, "Display errors: {}", info.display_errors).ok();
     writeln!(buf).ok();
     writeln!(buf, "---").ok();
+    writeln!(buf, "Press Vol: presets").ok();
     writeln!(buf, "Hold Vol+Gain").ok();
     writeln!(buf, "to exit").ok();
 
@@ -110,6 +112,16 @@ pub fn draw_info_right<D: DrawTarget<Color = Gray4>>(
         Size::new(DISPLAY_SIZE - 8, DISPLAY_SIZE - 8),
     );
     TextBox::with_textbox_style(buf.as_str(), bounds, style, textbox_style).draw(display)?;
+    Ok(())
+}
+
+/// Draw a page of text that fills the display, e.g. of the preset viewer.
+pub fn draw_page<D: DrawTarget<Color = Gray4>>(
+    display: &mut D,
+    text: &str,
+) -> Result<(), D::Error> {
+    let style = MonoTextStyle::new(&FONT_6X9, Gray4::WHITE);
+    Text::with_baseline(text, Point::new(4, 4), style, Baseline::Top).draw(display)?;
     Ok(())
 }
 
