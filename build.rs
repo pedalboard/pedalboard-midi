@@ -3,10 +3,9 @@
 //! For many projects this is optional, as the linker always searches the
 //! project root directory -- wherever `Cargo.toml` is. However, if you
 //! are using a workspace or have a more complicated build setup, this
-//! build script becomes required. Additionally, by requesting that
-//! Cargo re-run the build script whenever `memory.x` is changed,
-//! updating `memory.x` ensures a rebuild of the application with the
-//! new memory settings.
+//! build script becomes required.
+//!
+//! It also passes the git commit to the firmware as `GIT_HASH`.
 
 use std::env;
 use std::fs::File;
@@ -24,11 +23,21 @@ fn main() {
         .unwrap();
     println!("cargo:rustc-link-search={}", out.display());
 
-    // By default, Cargo will re-run a build script whenever
-    // any file in the project changes. By specifying `memory.x`
-    // here, we ensure the build script is only re-run when
-    // `memory.x` is changed.
-    println!("cargo:rerun-if-changed=memory.x");
+    // Everything that ends up in the firmware. A change or a new commit must
+    // update the version shown on the display.
+    const SOURCES: [&str; 6] = [
+        "src",
+        "Cargo.toml",
+        "Cargo.lock",
+        "build.rs",
+        "memory.x",
+        ".cargo",
+    ];
+    for path in SOURCES {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    // The log of HEAD changes with every commit, checkout and pull.
+    println!("cargo:rerun-if-changed=.git/logs/HEAD");
 
     let output = Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])
@@ -36,7 +45,8 @@ fn main() {
         .unwrap();
     let git_hash = String::from_utf8(output.stdout).unwrap();
     let dirty = Command::new("git")
-        .args(["status", "--porcelain"])
+        .args(["status", "--porcelain", "--"])
+        .args(SOURCES)
         .output()
         .unwrap();
     let suffix = if dirty.stdout.is_empty() { "" } else { "+dev" };
