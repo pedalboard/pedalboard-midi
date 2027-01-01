@@ -1,4 +1,5 @@
-use ssd1327_i2c::SSD1327I2C;
+use pedalboard_midi::screen::{self, Screen};
+use ssd1327_i2c::{Commands, SSD1327I2C};
 use tinybmp::Bmp;
 
 use embedded_graphics::{
@@ -42,28 +43,24 @@ pub struct Displays<I2CL, I2CR> {
 }
 
 impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
-    pub fn new(i2c_l: I2CL, i2c_r: I2CR, enabled: bool) -> Self {
-        if !enabled {
-            return Displays {
-                display_l: Display::new(i2c_l, 0x3D, false),
-                display_r: Display::new(i2c_r, 0x3C, false),
-            };
-        }
-        let display_l = Display::new(i2c_l, 0x3D, true);
-        let display_r = Display::new(i2c_r, 0x3C, true);
+    pub fn new(i2c_l: I2CL, i2c_r: I2CR) -> Self {
         Displays {
-            display_l,
-            display_r,
+            display_l: Display::new(i2c_l, 0x3D),
+            display_r: Display::new(i2c_r, 0x3C),
         }
     }
-    /// Repeat the setup after an error. The content has to be drawn again.
-    pub fn set_up_again(&mut self) {
-        if let Some(driver) = &mut self.display_l.driver {
-            driver.init();
-        }
-        if let Some(driver) = &mut self.display_r.driver {
-            driver.init();
-        }
+
+    /// Whether both displays answered the last time.
+    pub fn all_ready(&self) -> bool {
+        self.display_l.screen.is_ready() && self.display_r.screen.is_ready()
+    }
+
+    /// Set the displays up again after an error, and try those that didn't answer.
+    /// Returns whether the content has to be drawn again.
+    pub fn repair(&mut self, error: bool) -> bool {
+        let left = self.display_l.screen.repair(error);
+        let right = self.display_r.screen.repair(error);
+        left || right
     }
 
     pub fn splash_screen(&mut self) {
@@ -79,7 +76,7 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
     }
 
     pub fn draw_midi_log(&mut self, midi_log: &pedalboard_midi::display::MidiLog) {
-        if let Some(display) = &mut self.display_l.driver {
+        if let Some(display) = self.display_l.ready() {
             midi_log.draw(display).ok();
             display.flush().ok();
         }
@@ -87,7 +84,7 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
 
     /// Draw MIDI log on the right display only (for config mode).
     pub fn draw_midi_log_right(&mut self, midi_log: &pedalboard_midi::display::MidiLog) {
-        if let Some(display) = &mut self.display_r.driver {
+        if let Some(display) = self.display_r.ready() {
             midi_log.draw(display).ok();
             display.flush().ok();
         }
@@ -95,12 +92,12 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
 
     pub fn draw_performance(&mut self, preset: &pedalboard_midi::views::performance::PresetMeta) {
         use pedalboard_midi::views::performance;
-        if let Some(display) = &mut self.display_l.driver {
+        if let Some(display) = self.display_l.ready() {
             display.clear(Gray4::BLACK).ok();
             performance::draw(display, preset, performance::Side::Left).ok();
             display.flush().ok();
         }
-        if let Some(display) = &mut self.display_r.driver {
+        if let Some(display) = self.display_r.ready() {
             display.clear(Gray4::BLACK).ok();
             performance::draw(display, preset, performance::Side::Right).ok();
             display.flush().ok();
@@ -113,7 +110,7 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
         preset: &pedalboard_midi::views::performance::PresetMeta,
     ) {
         use pedalboard_midi::views::performance;
-        if let Some(display) = &mut self.display_l.driver {
+        if let Some(display) = self.display_l.ready() {
             display.clear(Gray4::BLACK).ok();
             performance::draw(display, preset, performance::Side::Left).ok();
             display.flush().ok();
@@ -126,7 +123,7 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
         preset: &pedalboard_midi::views::performance::PresetMeta,
     ) {
         use pedalboard_midi::views::performance;
-        if let Some(display) = &mut self.display_r.driver {
+        if let Some(display) = self.display_r.ready() {
             display.clear(Gray4::BLACK).ok();
             performance::draw(display, preset, performance::Side::Right).ok();
             display.flush().ok();
@@ -147,7 +144,7 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
         // Right display: F(5)=row0, B(1)=row1, C(2)=row2
         let right_rows: [(usize, u32); 3] = [(5, 0), (1, 1), (2, 2)];
 
-        if let Some(display) = &mut self.display_l.driver {
+        if let Some(display) = self.display_l.ready() {
             for &(btn, row) in &left_rows {
                 if changed[btn] {
                     performance::draw_row(display, preset, performance::Side::Left, row).ok();
@@ -161,7 +158,7 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
             }
         }
 
-        if let Some(display) = &mut self.display_r.driver {
+        if let Some(display) = self.display_r.ready() {
             for &(btn, row) in &right_rows {
                 if changed[btn] {
                     performance::draw_row(display, preset, performance::Side::Right, row).ok();
@@ -176,14 +173,14 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
         use pedalboard_midi::views::overlay;
         match loc {
             DisplayLocation::L => {
-                if let Some(display) = &mut self.display_l.driver {
+                if let Some(display) = self.display_l.ready() {
                     display.clear(Gray4::BLACK).ok();
                     overlay::draw(display, label, value).ok();
                     display.flush().ok();
                 }
             }
             DisplayLocation::R => {
-                if let Some(display) = &mut self.display_r.driver {
+                if let Some(display) = self.display_r.ready() {
                     display.clear(Gray4::BLACK).ok();
                     overlay::draw(display, label, value).ok();
                     display.flush().ok();
@@ -198,14 +195,14 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
         use pedalboard_midi::views::overlay;
         match loc {
             DisplayLocation::L => {
-                if let Some(display) = &mut self.display_l.driver {
+                if let Some(display) = self.display_l.ready() {
                     display.clear(Gray4::BLACK).ok();
                     overlay::draw(display, label, value).ok();
                     display.flush_rows(40, 125).ok();
                 }
             }
             DisplayLocation::R => {
-                if let Some(display) = &mut self.display_r.driver {
+                if let Some(display) = self.display_r.ready() {
                     display.clear(Gray4::BLACK).ok();
                     overlay::draw(display, label, value).ok();
                     display.flush_rows(40, 125).ok();
@@ -219,24 +216,24 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
         // Arrow on the side of the button pressed, number+name on the other
         if forward {
             // F is right → arrow on right, preset on left
-            if let Some(display) = &mut self.display_l.driver {
+            if let Some(display) = self.display_l.ready() {
                 display.clear(Gray4::BLACK).ok();
                 preset_overlay::draw(display, number, name).ok();
                 display.flush().ok();
             }
-            if let Some(display) = &mut self.display_r.driver {
+            if let Some(display) = self.display_r.ready() {
                 display.clear(Gray4::BLACK).ok();
                 preset_overlay::draw_name(display, ">>").ok();
                 display.flush().ok();
             }
         } else {
             // D is left → arrow on left, preset on right
-            if let Some(display) = &mut self.display_l.driver {
+            if let Some(display) = self.display_l.ready() {
                 display.clear(Gray4::BLACK).ok();
                 preset_overlay::draw_name(display, "<<").ok();
                 display.flush().ok();
             }
-            if let Some(display) = &mut self.display_r.driver {
+            if let Some(display) = self.display_r.ready() {
                 display.clear(Gray4::BLACK).ok();
                 preset_overlay::draw(display, number, name).ok();
                 display.flush().ok();
@@ -247,7 +244,7 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
     /// Show preset overlay on the left display only (right keeps performance view).
     pub fn draw_preset_overlay_left(&mut self, number: u8, name: &str, forward: bool) {
         use pedalboard_midi::views::preset_overlay;
-        if let Some(display) = &mut self.display_l.driver {
+        if let Some(display) = self.display_l.ready() {
             display.clear(Gray4::BLACK).ok();
             let arrow = if forward { ">>" } else { "<<" };
             preset_overlay::draw_with_arrow(display, number, name, arrow).ok();
@@ -258,12 +255,12 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
     pub fn draw_long_press_hint(&mut self, label: &str) {
         use pedalboard_midi::views::preset_overlay;
         // Show hint on both displays
-        if let Some(display) = &mut self.display_l.driver {
+        if let Some(display) = self.display_l.ready() {
             display.clear(Gray4::BLACK).ok();
             preset_overlay::draw_long_press_hint(display, label).ok();
             display.flush().ok();
         }
-        if let Some(display) = &mut self.display_r.driver {
+        if let Some(display) = self.display_r.ready() {
             display.clear(Gray4::BLACK).ok();
             preset_overlay::draw_long_press_hint(display, label).ok();
             display.flush().ok();
@@ -279,14 +276,14 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
             .build();
         let bounds = Rectangle::new(Point::zero(), Size::new(128, 128));
 
-        if let Some(display) = &mut self.display_l.driver {
+        if let Some(display) = self.display_l.ready() {
             display.clear(Gray4::BLACK).ok();
             TextBox::with_textbox_style(label, bounds, character_style, textbox_style)
                 .draw(display)
                 .ok();
             display.flush().ok();
         }
-        if let Some(display) = &mut self.display_r.driver {
+        if let Some(display) = self.display_r.ready() {
             display.clear(Gray4::BLACK).ok();
             TextBox::with_textbox_style(label, bounds, character_style, textbox_style)
                 .draw(display)
@@ -304,14 +301,14 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
             .build();
         let bounds = Rectangle::new(Point::zero(), Size::new(128, 128));
 
-        if let Some(display) = &mut self.display_l.driver {
+        if let Some(display) = self.display_l.ready() {
             display.clear(Gray4::BLACK).ok();
             TextBox::with_textbox_style(text, bounds, character_style, textbox_style)
                 .draw(display)
                 .ok();
             display.flush().ok();
         }
-        if let Some(display) = &mut self.display_r.driver {
+        if let Some(display) = self.display_r.ready() {
             display.clear(Gray4::BLACK).ok();
             display.flush().ok();
         }
@@ -325,14 +322,14 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
             .vertical_alignment(VerticalAlignment::Middle)
             .build();
         let bounds = Rectangle::new(Point::zero(), Size::new(128, 128));
-        if let Some(display) = &mut self.display_l.driver {
+        if let Some(display) = self.display_l.ready() {
             display.clear(Gray4::BLACK).ok();
             TextBox::with_textbox_style(text, bounds, character_style, textbox_style)
                 .draw(display)
                 .ok();
             display.flush().ok();
         }
-        if let Some(display) = &mut self.display_r.driver {
+        if let Some(display) = self.display_r.ready() {
             display.clear(Gray4::BLACK).ok();
             TextBox::with_textbox_style(text, bounds, character_style, textbox_style)
                 .draw(display)
@@ -352,7 +349,7 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
             Badge::Off => ("OFF", false),
             Badge::Problem => ("!", true),
         };
-        if let Some(display) = &mut self.display_l.driver {
+        if let Some(display) = self.display_l.ready() {
             views::badge::draw(display, text, filled).ok();
             display.flush_rows(20, 40).ok();
         }
@@ -362,12 +359,12 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
 
     pub fn draw_config_entered(&mut self) {
         use pedalboard_midi::views::config_mode;
-        if let Some(display) = &mut self.display_l.driver {
+        if let Some(display) = self.display_l.ready() {
             display.clear(Gray4::BLACK).ok();
             config_mode::draw_entered(display).ok();
             display.flush().ok();
         }
-        if let Some(display) = &mut self.display_r.driver {
+        if let Some(display) = self.display_r.ready() {
             display.clear(Gray4::BLACK).ok();
             config_mode::draw_entered(display).ok();
             display.flush().ok();
@@ -376,12 +373,12 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
 
     pub fn draw_config_info(&mut self, info: &pedalboard_midi::config_mode::InfoScreen) {
         use pedalboard_midi::views::config_mode;
-        if let Some(display) = &mut self.display_l.driver {
+        if let Some(display) = self.display_l.ready() {
             display.clear(Gray4::BLACK).ok();
             config_mode::draw_info_left(display, info).ok();
             display.flush().ok();
         }
-        if let Some(display) = &mut self.display_r.driver {
+        if let Some(display) = self.display_r.ready() {
             display.clear(Gray4::BLACK).ok();
             config_mode::draw_info_right(display, info).ok();
             display.flush().ok();
@@ -390,7 +387,7 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
 
     pub fn draw_config_button_press(&mut self, button: &str, detail: &str) {
         use pedalboard_midi::views::config_mode;
-        if let Some(display) = &mut self.display_l.driver {
+        if let Some(display) = self.display_l.ready() {
             display.clear(Gray4::BLACK).ok();
             config_mode::draw_button_press(display, button, detail).ok();
             display.flush().ok();
@@ -399,7 +396,7 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
 
     pub fn draw_config_encoder_turn(&mut self, encoder: &str, detail: &str) {
         use pedalboard_midi::views::config_mode;
-        if let Some(display) = &mut self.display_l.driver {
+        if let Some(display) = self.display_l.ready() {
             display.clear(Gray4::BLACK).ok();
             config_mode::draw_encoder_turn(display, encoder, detail).ok();
             display.flush().ok();
@@ -408,7 +405,7 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
 
     pub fn draw_config_expression(&mut self, pedal: &str, raw_adc: u16, detail: &str) {
         use pedalboard_midi::views::config_mode;
-        if let Some(display) = &mut self.display_l.driver {
+        if let Some(display) = self.display_l.ready() {
             display.clear(Gray4::BLACK).ok();
             config_mode::draw_expression(display, pedal, raw_adc, detail).ok();
             display.flush().ok();
@@ -416,34 +413,38 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
     }
 }
 
+struct Driver<I2C>(SSD1327I2C<I2C>);
+
+impl<I2C: I2c> screen::Driver for Driver<I2C> {
+    fn answers(&mut self) -> bool {
+        self.0.send_cmd(Commands::ContrastControl(255)).is_ok()
+    }
+
+    fn init(&mut self) {
+        self.0.init();
+    }
+}
+
 struct Display<I2C> {
-    driver: Option<SSD1327I2C<I2C>>,
+    screen: Screen<Driver<I2C>>,
 }
 
 impl<I2C: I2c> Display<I2C> {
-    fn new(i2c: I2C, addr: u8, enabled: bool) -> Self {
-        if !enabled {
-            return Display { driver: None };
+    fn new(i2c: I2C, addr: u8) -> Self {
+        let screen = Screen::new(Driver(SSD1327I2C::with_addr(i2c, addr)));
+        if !screen.is_ready() {
+            defmt::warn!("Display at 0x{:02x} doesn't answer", addr);
         }
-
-        let mut driver = ssd1327_i2c::SSD1327I2C::with_addr(i2c, addr);
-        driver.init();
-
-        // Verify the display responds after init
-        if driver
-            .send_cmd(ssd1327_i2c::Commands::ContrastControl(255))
-            .is_err()
-        {
-            defmt::warn!("Display at 0x{:02x} init failed — disabled", addr);
-            return Display { driver: None };
-        }
-
-        Display {
-            driver: Option::Some(driver),
-        }
+        Display { screen }
     }
+
+    /// The driver, if the display answers.
+    fn ready(&mut self) -> Option<&mut SSD1327I2C<I2C>> {
+        self.screen.ready().map(|driver| &mut driver.0)
+    }
+
     fn splash_screen(&mut self) {
-        if let Some(disp) = &mut self.driver {
+        if let Some(disp) = self.ready() {
             let bmp_data = include_bytes!("../../../img/pedalboard-logo.bmp");
             let bmp = Bmp::from_slice(bmp_data).unwrap();
             Image::new(&bmp, Point::new(0, 0)).draw(disp).ok();
@@ -454,7 +455,7 @@ impl<I2C: I2c> Display<I2C> {
     }
 
     fn show(&mut self) {
-        if let Some(display) = &mut self.driver {
+        if let Some(display) = self.ready() {
             display.clear(Gray4::BLACK).ok();
 
             let text = version_string!();

@@ -53,3 +53,7 @@ path = "tests/i2c.rs"
 [[test]]
 name = "pending_display"
 path = "tests/pending_display.rs"
+
+[[test]]
+name = "screen"
+path = "tests/screen.rs"
