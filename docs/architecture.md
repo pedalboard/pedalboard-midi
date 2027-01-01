@@ -6,16 +6,17 @@ The firmware uses RTIC v2 with async tasks on the RP2040. Dispatcher: `SW0_IRQ`.
 
 | Task | Priority | Type | Purpose |
 |------|----------|------|---------|
-| `usb_rx` | 3 | ISR (`USBCTRL_IRQ`) | USB MIDI packet receive, SysEx reassembly, PE dispatch |
-| `midi_in` | 1 (default) | ISR (`UART0_IRQ`) | DIN MIDI input, LED triggers, DIN→USB thru |
-| `poll_input` | 1 | async | Button/encoder/expression polling (5ms), MIDI out, preset switching |
-| `persist` | 1 | async | Flash config store + EEPROM state, load-on-boot, save-on-change |
-| `sysex_processor` | 1 | async | PE SysEx responses → USB out |
-| `send_to_usb_midi` | 1 | async | USB MIDI TX queue drain |
-| `display_out` | 1 | async | OLED rendering (performance view, overlays) |
-| `led_out` | 1 | async | LED ring/single rendering, 50Hz tick loop via PIO |
-| `midi_clock` | 1 | async | BPM-driven MIDI Clock (0xF8) to DIN + USB |
-| `blink` | 1 | async | Debug heartbeat LED (500ms) |
+| `usb_rx` | 3 | ISR (`USBCTRL_IRQ`) | USB MIDI packet receive, SysEx reassembly, PE dispatch and replies |
+| `poll_input` | 2 | async | Button/encoder/expression polling (1ms), MIDI out, preset switching |
+| `send_to_usb_midi` | 2 | async | USB MIDI TX queue drain |
+| `led_out` | 2 | async | LED ring/single rendering via PIO and DMA |
+| `midi_clock` | 2 | async | BPM-driven MIDI Clock (0xF8) to DIN + USB |
+| `midi_in` | 1 | ISR (`UART0_IRQ`) | DIN MIDI input, DIN→USB thru |
+| `display_out` | 0 | async | OLED rendering (performance view, overlays, badge) |
+| `persist` | 0 | async | Flash config store + EEPROM state, load-on-boot, save-on-change |
+| `blink` | 0 | async | Debug heartbeat LED (500ms) |
+
+Drawing blocks the other tasks of priority 0 for up to 0.2 s per display, so nothing that handles MIDI may run there. `PendingDisplay` keeps only the newest value per display, because encoder steps arrive faster than they can be drawn.
 
 Inter-task communication uses `rtic_sync::channel` (bounded, lock-free).
 
@@ -23,32 +24,32 @@ Inter-task communication uses `rtic_sync::channel` (bounded, lock-free).
 
 ```mermaid
 graph LR
-    subgraph "Priority 3 (ISR)"
-        USB_RX[usb_rx<br/>SysEx · PE Set/Get]
-        MIDI_IN[midi_in<br/>DIN MIDI input]
+    subgraph "ISR"
+        USB_RX[usb_rx, priority 3<br/>SysEx · PE Set/Get]
+        MIDI_IN[midi_in, priority 1<br/>DIN MIDI input]
     end
 
-    subgraph "Priority 1 (Async Tasks)"
+    subgraph "Priority 2 (Async Tasks)"
         POLL[poll_input<br/>1ms loop · events]
-        DISPLAY[display_out<br/>200ms loop · labels]
-        LED[led_writer<br/>SPI render]
-        SYSEX[sysex_processor<br/>PE responses]
-        PERSIST[persist<br/>Flash read/write]
         SEND[send_to_usb_midi<br/>USB out queue]
-        BLINK[blink<br/>heartbeat LED]
+        LED[led_out<br/>PIO + DMA]
         CLOCK[midi_clock<br/>BPM sync]
-        MON[mon_off<br/>activity LED timeout]
+    end
+
+    subgraph "Priority 0 (Async Tasks)"
+        DISPLAY[display_out<br/>200ms loop · labels]
+        PERSIST[persist<br/>Flash read/write]
+        BLINK[blink<br/>heartbeat LED]
     end
 
     USB_RX -->|PersistCommand| PERSIST
-    USB_RX -->|SysEx responses| SYSEX
     USB_RX -->|USB packets| SEND
-    MIDI_IN -->|LED data| LED
+    MIDI_IN -->|MIDI| POLL
     POLL -->|USB packets| SEND
     POLL -->|LED data| LED
-    POLL -->|display msgs| DISPLAY
-    SYSEX -->|USB packets| SEND
+    POLL -->|PendingDisplay| DISPLAY
     PERSIST -->|pe_config| POLL
+    CLOCK -->|clock| SEND
 ```
 
 ## PeHandler State Machine
@@ -132,6 +133,10 @@ PE presets and global config share the `persist` task and `ConfigStore` with sep
 
 The `Config` struct lives in a shared RTIC resource protected by a critical-section lock. Presets are deserialized at boot and kept in RAM for zero-latency access during performance.
 
+## Display errors
+
+`src/i2c.rs` limits every wait to 10 ms and reports every missing acknowledge. After a timeout it resets the I²C controller and frees the bus. After any display error, `display_out` sets the displays up again and redraws them, at most once a second. Config mode shows the number of errors since the start.
+
 ## CM5 status
 
 The bridge on the CM5 sends its status every second and on every change. The controller only shows it and never changes the mode by itself: A+F sends a request, and the display follows the answer.
@@ -139,16 +144,19 @@ The bridge on the CM5 sends its status every second and on every change. The con
 | Message | Direction | Meaning |
 |---|---|---|
 | `F0 7D 01 <mode> F7` | to the CM5 | Request a mode: 0 studio, 1 gig |
-| `F0 7D 02 <mode> <health> F7` | from the CM5 | Status. Health: 0 busy, 1 ready, 2 ready and safe to cut the power, 3 rig not loaded |
+| `F0 7D 02 <mode> <health> F7` | from the CM5 | Status. Health: 0 busy, 1 ready, 2 ready and safe to cut the power, 3 rig not loaded, 4 shutting down, 5 restarting |
 
 | Badge next to button D | Meaning |
 |---|---|
 | none | Studio mode, all OK, or no CM5 |
 | `GIG` filled | Gig mode, the power can be cut |
 | `GIG` outlined | Gig mode, but the disk is still writable |
-| `...` | The CM5 is starting or changing the mode |
-| `!` | Rig not loaded, or no status for 5 seconds |
+| `...` | The CM5 is starting, stopping or changing the mode |
+| `OFF` | The CM5 was shut down normally, at least 10 seconds ago |
+| `!` | Rig not loaded, or no status for 5 seconds (45 seconds for a restart) |
 
 Before the first status, text on the CM5's serial console (UART1, GPIO 9, 115200 baud) shows that a CM5 is starting. If no status follows within 30 seconds, the badge changes to `!`. GPIO 8 stays an input, because an adapter on J16 may drive that line.
+
+When the CM5 is switched on again after `OFF`, text on the console changes the badge to `...` in the same way.
 
 Without a CM5, no message and no text arrive, so no badge is shown. A+F then shows `NO CM5`.

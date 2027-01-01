@@ -53,13 +53,13 @@ mod app {
         gpio::{
             bank0::{
                 Gpio0, Gpio1, Gpio10, Gpio11, Gpio16, Gpio17, Gpio18, Gpio19, Gpio2, Gpio20,
-                Gpio21, Gpio24, Gpio25, Gpio3, Gpio4, Gpio5, Gpio6, Gpio7, Gpio9,
+                Gpio21, Gpio3, Gpio4, Gpio5, Gpio6, Gpio7, Gpio9,
             },
             FunctionI2C, FunctionSio, FunctionUart, Pin, Pins, PullDown, PullUp, SioInput,
             SioOutput,
         },
         i2c::I2C,
-        pac::{I2C0, UART0, UART1},
+        pac::{UART0, UART1},
         pio::PIOExt,
         typelevel::{OptionTNone, OptionTSome},
         uart::{DataBits, Reader, StopBits, UartConfig, UartPeripheral, Writer},
@@ -91,13 +91,8 @@ mod app {
     type MidiOut = embedded_midi::MidiOut<Writer<UART0, MidiUartPins>>;
     type MidiIn = embedded_midi::MidiIn<Reader<UART0, MidiUartPins>>;
 
-    pub type I2CBus = I2C<
-        I2C0,
-        (
-            Pin<Gpio24, FunctionI2C, PullUp>,
-            Pin<Gpio25, FunctionI2C, PullUp>,
-        ),
-    >;
+    pub type I2CBus = pedalboard_midi::i2c::Bus<crate::hmi::i2c_controller::I2cController>;
+    static DISPLAY_ERRORS: pedalboard_midi::i2c::Errors = pedalboard_midi::i2c::Errors::new();
 
     type DigInPin<P> = Pin<P, FunctionSio<SioInput>, PullUp>;
     pub type InputPins = Inputs<
@@ -125,6 +120,7 @@ mod app {
         state_store: midi_controller::state::PresetStateStore,
         presets_skipped: u8,
         button_active: [bool; 6],
+        pending_display: pedalboard_midi::pending_display::PendingDisplay,
         eeprom: Eeprom,
     }
 
@@ -338,7 +334,7 @@ mod app {
 
         let sda_pin: Pin<_, FunctionI2C, PullUp> = sda_test.reconfigure();
         let scl_pin: Pin<_, FunctionI2C, PullUp> = pins.gpio25.reconfigure();
-        let mut i2c = I2C::i2c0(
+        let i2c = I2C::i2c0(
             ctx.device.I2C0,
             sda_pin,
             scl_pin,
@@ -346,6 +342,9 @@ mod app {
             &mut resets,
             &clocks.system_clock,
         );
+        let i2c =
+            crate::hmi::i2c_controller::I2cController::new(i2c, clocks.system_clock.freq().to_Hz());
+        let mut i2c = pedalboard_midi::i2c::Bus::new(i2c, &DISPLAY_ERRORS);
 
         // Read runtime state from EEPROM
         let write_cycle = clocks.system_clock.freq().to_kHz() * (eeprom::WRITE_CYCLE_MS + 1);
@@ -376,8 +375,6 @@ mod app {
         send_to_usb_midi::spawn(usb_receiver).unwrap();
 
         let (display_sender, display_receiver) = make_channel!([u8; 3], DISPLAY_LOG_CAPACITY);
-        let (display_event_sender, display_event_receiver) =
-            make_channel!(pedalboard_midi::pe_handler::DisplayEvent, 4);
 
         let (led_sender, led_receiver) = make_channel!(LedEvent, LED_CAPACITY);
         let (din_thru_sender, din_thru_receiver) = make_channel!([u8; 3], DIN_THRU_CAPACITY);
@@ -396,7 +393,6 @@ mod app {
         poll_input::spawn(
             usb_sender.clone(),
             display_sender,
-            display_event_sender,
             led_sender.clone(),
             persist_sender.clone(),
             config_display_sender,
@@ -404,7 +400,6 @@ mod app {
         .unwrap();
         display_out::spawn(
             display_receiver,
-            display_event_receiver,
             system_status_receiver,
             config_display_receiver,
         )
@@ -432,6 +427,7 @@ mod app {
                 state_store: restored_state,
                 presets_skipped: 0,
                 button_active: [false; 6],
+                pending_display: pedalboard_midi::pending_display::PendingDisplay::new(),
                 eeprom,
             },
             Local {
@@ -470,12 +466,11 @@ mod app {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[task(priority = 2, local = [inputs, uart_midi_out, din_thru_receiver, trigger_receiver], shared = [active_preset, pe_config, global_config, state_store, button_active, &eeprom])]
+    #[task(priority = 2, local = [inputs, uart_midi_out, din_thru_receiver, trigger_receiver], shared = [active_preset, pe_config, global_config, state_store, button_active, pending_display, &eeprom])]
     async fn poll_input(
         mut ctx: poll_input::Context,
         mut sender: Sender<'static, UsbMidiEventPacket, USB_OUT_CAPACITY>,
         mut _display_sender: Sender<'static, [u8; 3], DISPLAY_LOG_CAPACITY>,
-        mut display_event_sender: Sender<'static, pedalboard_midi::pe_handler::DisplayEvent, 4>,
         mut led_sender: Sender<'static, LedEvent, LED_CAPACITY>,
         mut persist_sender: Sender<
             'static,
@@ -831,6 +826,7 @@ mod app {
                         din_enabled: din_enabled_cfg,
                         midi_clock: midi_clock_cfg,
                         bpm: bpm_cfg,
+                        display_errors: DISPLAY_ERRORS.count(),
                         din_to_usb_thru: din_to_usb_cfg,
                         usb_to_din_thru: usb_to_din_cfg,
                         usb_to_usb_thru: usb_to_usb_cfg,
@@ -875,9 +871,9 @@ mod app {
                 if let Some(bpm) = result.bpm {
                     ctx.shared.global_config.lock(|gc| gc.bpm = bpm);
                     if !result.preset_changed && !config_active {
-                        display_event_sender
-                            .try_send(pedalboard_midi::pe_handler::DisplayEvent::BpmOverlay { bpm })
-                            .ok();
+                        ctx.shared.pending_display.lock(|p| {
+                            p.put(pedalboard_midi::pe_handler::DisplayEvent::BpmOverlay { bpm })
+                        });
                     }
                 }
                 // Handle clock start/stop from button actions
@@ -890,9 +886,11 @@ mod app {
                 }
                 // Send display events directly (no MIDI round-trip)
                 if !config_active {
-                    for evt in result.display {
-                        display_event_sender.try_send(evt).ok();
-                    }
+                    ctx.shared.pending_display.lock(|p| {
+                        for evt in result.display {
+                            p.put(evt);
+                        }
+                    });
                 }
                 // Update LEDs and preset index on actual switch
                 let led_dirty = result.leds_changed || result.preset_changed;
@@ -1444,7 +1442,8 @@ mod app {
         }
     }
 
-    #[task(shared = [usb_midi, usb_dev])]
+    /// Runs before drawing, which takes up to 0.2 s per display.
+    #[task(priority = 2, shared = [usb_midi, usb_dev])]
     async fn send_to_usb_midi(
         mut ctx: send_to_usb_midi::Context,
         mut receiver: Receiver<'static, UsbMidiEventPacket, USB_OUT_CAPACITY>,
@@ -1504,11 +1503,10 @@ mod app {
         }
     }
 
-    #[task(local = [displays, cm5_console], shared = [active_preset, pe_config, button_active])]
+    #[task(local = [displays, cm5_console], shared = [active_preset, pe_config, button_active, pending_display])]
     async fn display_out(
         mut ctx: display_out::Context,
         mut receiver: Receiver<'static, [u8; 3], DISPLAY_LOG_CAPACITY>,
-        mut event_receiver: Receiver<'static, pedalboard_midi::pe_handler::DisplayEvent, 4>,
         mut system_status_receiver: Receiver<'static, SystemStatus, SYSTEM_STATUS_CAPACITY>,
         mut config_display_receiver: Receiver<
             'static,
@@ -1552,6 +1550,9 @@ mod app {
         let mut config_mode_active = false;
         let mut gig_mode = false;
         let mut shown_badge = Badge::None;
+        // Labels of the overlays that are shown, left and right.
+        let mut overlay_labels: [Option<String<16>>; 2] = [None, None];
+        let mut recovered_at = now_ms();
 
         loop {
             let mut show_overlay = false;
@@ -1579,9 +1580,11 @@ mod app {
             if !config_mode_active {
                 if gig_mode != CM5.is_gig() {
                     gig_mode = !gig_mode;
+                    overlay_labels = [None, None];
                     displays.draw_mode_change(if gig_mode { "GIG\nMODE" } else { "STUDIO" });
                     overlay_ticks = OVERLAY_DURATION;
                 } else if CM5.take_failed_request() {
+                    overlay_labels = [None, None];
                     displays.draw_mode_change("NO CM5");
                     overlay_ticks = OVERLAY_DURATION;
                 }
@@ -1643,6 +1646,19 @@ mod app {
             if config_mode_active {
                 Mono::delay(200.millis()).await;
                 continue;
+            }
+
+            // After an error the picture is incomplete. Set the displays up again and redraw,
+            // at most once a second in case a display stays broken.
+            if now_ms().wrapping_sub(recovered_at) >= 1_000 && DISPLAY_ERRORS.take_new() {
+                warn!("display error, {} so far", DISPLAY_ERRORS.count());
+                displays.set_up_again();
+                displays.draw_performance(&presets[current_preset as usize % presets.len()]);
+                displays.draw_status_badge(badge);
+                shown_badge = badge;
+                overlay_labels = [None, None];
+                overlay_ticks = 0;
+                recovered_at = now_ms();
             }
 
             // SysEx debug mode (currently unused)
@@ -1728,6 +1744,7 @@ mod app {
                 });
                 if !debug_mode {
                     debug!("DISP: preset_switch overlay_left + perf_right");
+                    overlay_labels = [None, None];
                     displays.draw_preset_overlay_left(
                         current_preset + 1,
                         presets[idx].name.as_str(),
@@ -1759,7 +1776,8 @@ mod app {
             }
 
             // PE display events (direct from action layer, no MIDI round-trip)
-            while let Ok(evt) = event_receiver.try_recv() {
+            let pending = ctx.shared.pending_display.lock(|p| p.take());
+            for evt in pending {
                 use crate::hmi::display::DisplayLocation;
                 use pedalboard_midi::pe_handler::{DisplayEvent, DisplaySide};
                 if !debug_mode {
@@ -1778,10 +1796,12 @@ mod app {
                             } else {
                                 label.as_str()
                             };
-                            if overlay_ticks > 0 {
+                            let shown = &mut overlay_labels[loc.index()];
+                            if shown.as_deref() == Some(lbl) {
                                 displays.update_overlay_value(loc, lbl, *value);
                             } else {
                                 displays.draw_overlay(loc, lbl, *value);
+                                *shown = String::try_from(lbl).ok();
                             }
                             debug!("DISP: enc/analog overlay");
                             overlay_ticks = OVERLAY_DURATION;
@@ -1802,6 +1822,7 @@ mod app {
                                 write!(buf, "BPM\n\n{}", bpm).ok();
                             }
                             displays.draw_message(buf.as_str());
+                            overlay_labels = [None, None];
                             overlay_ticks = OVERLAY_DURATION;
                             show_overlay = true;
                         }
@@ -1960,6 +1981,7 @@ mod app {
                 overlay_ticks -= 1;
                 if overlay_ticks == 0 {
                     debug!("DISP: overlay_timeout → perf_both");
+                    overlay_labels = [None, None];
                     let idx = (current_preset as usize) % presets.len();
                     // Re-sync button state before final draw.
                     ctx.shared.button_active.lock(|ba| {
@@ -1972,7 +1994,13 @@ mod app {
                 }
             }
 
-            Mono::delay(200.millis()).await;
+            // Follow an encoder more closely while it's turned.
+            let pause = if show_overlay {
+                20.millis()
+            } else {
+                200.millis()
+            };
+            Mono::delay(pause).await;
         }
     }
 

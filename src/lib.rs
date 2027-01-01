@@ -43,10 +43,12 @@ pub mod config_mode;
 pub mod display;
 pub mod eeprom;
 pub mod events;
+pub mod i2c;
 pub mod ledring;
 pub mod leds;
 pub mod pe_handler;
 pub mod pe_sysex;
+pub mod pending_display;
 pub mod persist;
 #[cfg(target_arch = "arm")]
 pub mod storage;

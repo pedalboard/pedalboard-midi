@@ -10,12 +10,18 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 const STATUS_TIMEOUT_MS: u32 = 5_000;
 /// Time from the first console text until the status has to arrive.
 const START_TIMEOUT_MS: u32 = 30_000;
+/// Time from the announcement of a restart until the next status has to arrive.
+const RESTART_TIMEOUT_MS: u32 = 45_000;
+/// Time from the announcement of a shutdown until the CM5 counts as off. Takes about 2 s.
+const SHUTDOWN_MS: u32 = 10_000;
 /// Characters on the console that count as text. Interference causes only a few.
 const MIN_CONSOLE_TEXT: u8 = 16;
 
 const BUSY: u8 = 0;
 const SAFE_TO_POWER_OFF: u8 = 2;
 const PROBLEM: u8 = 3;
+const SHUTTING_DOWN: u8 = 4;
+const RESTARTING: u8 = 5;
 const GIG: u8 = 0x10;
 
 /// The status badge on the display.
@@ -27,8 +33,10 @@ pub enum Badge {
     Gig,
     /// Gig mode, and the power can be cut.
     GigSafe,
-    /// Starting or changing the mode.
+    /// Starting, stopping or changing the mode.
     Busy,
+    /// Shut down normally.
+    Off,
     /// The rig isn't loaded, or the CM5 doesn't answer.
     Problem,
 }
@@ -59,7 +67,12 @@ impl Cm5 {
     /// Returns false for any other message.
     pub fn handle_sysex(&self, sysex: &[u8], now_ms: u32) -> bool {
         match *sysex {
-            [0xF0, 0x7D, 0x02, mode @ 0..=1, health @ 0..=PROBLEM, 0xF7] => {
+            [0xF0, 0x7D, 0x02, mode @ 0..=1, health @ 0..=RESTARTING, 0xF7] => {
+                if health == SHUTTING_DOWN {
+                    // Look for text again, in case the CM5 is switched on later.
+                    self.console_text.store(0, Relaxed);
+                    self.console_at.store(0, Relaxed);
+                }
                 self.status.store(mode * GIG + health, Relaxed);
                 self.status_at.store(now_ms.max(1), Relaxed);
                 true
@@ -70,6 +83,11 @@ impl Cm5 {
 
     /// Text from the serial console of the CM5.
     pub fn handle_console(&self, data: &[u8], now_ms: u32) {
+        if self.health() == SHUTTING_DOWN
+            && !passed(self.status_at.load(Relaxed), SHUTDOWN_MS, now_ms)
+        {
+            return; // Messages of the shutdown.
+        }
         let text = data.iter().filter(|b| matches!(b, b' '..=b'~')).count();
         let before = self.console_text.load(Relaxed);
         if before >= MIN_CONSOLE_TEXT {
@@ -82,26 +100,36 @@ impl Cm5 {
         self.console_text.store(total, Relaxed);
     }
 
+    fn health(&self) -> u8 {
+        self.status.load(Relaxed) & !GIG
+    }
+
     pub fn is_gig(&self) -> bool {
         self.status.load(Relaxed) & GIG != 0
     }
 
     pub fn badge(&self, now_ms: u32) -> Badge {
-        let passed = |since: u32, limit| now_ms.wrapping_sub(since) as i32 > limit as i32;
         let (status_at, console_at) = (self.status_at.load(Relaxed), self.console_at.load(Relaxed));
         let status = self.status.load(Relaxed);
-        if status_at == 0 {
+        let health = status & !GIG;
+        if status_at == 0 || health == SHUTTING_DOWN {
             return match console_at {
-                0 => Badge::None,
-                at if passed(at, START_TIMEOUT_MS) => Badge::Problem,
+                0 if status_at == 0 => Badge::None,
+                0 if passed(status_at, SHUTDOWN_MS, now_ms) => Badge::Off,
+                0 => Badge::Busy,
+                at if passed(at, START_TIMEOUT_MS, now_ms) => Badge::Problem,
                 _ => Badge::Busy,
             };
         }
-        if passed(status_at, STATUS_TIMEOUT_MS) {
+        let timeout = match health {
+            RESTARTING => RESTART_TIMEOUT_MS,
+            _ => STATUS_TIMEOUT_MS,
+        };
+        if passed(status_at, timeout, now_ms) {
             return Badge::Problem;
         }
-        match (status & GIG != 0, status & !GIG) {
-            (_, BUSY) => Badge::Busy,
+        match (status & GIG != 0, health) {
+            (_, BUSY | RESTARTING) => Badge::Busy,
             (_, PROBLEM) => Badge::Problem,
             (true, SAFE_TO_POWER_OFF) => Badge::GigSafe,
             (true, _) => Badge::Gig,
@@ -113,8 +141,10 @@ impl Cm5 {
     /// when the CM5 answers.
     pub fn request_other_mode(&self, now_ms: u32) -> [u8; 5] {
         let status_at = self.status_at.load(Relaxed);
-        let age = now_ms.wrapping_sub(status_at) as i32;
-        if status_at == 0 || age > STATUS_TIMEOUT_MS as i32 {
+        if status_at == 0
+            || self.health() >= SHUTTING_DOWN
+            || passed(status_at, STATUS_TIMEOUT_MS, now_ms)
+        {
             self.request_failed.store(true, Relaxed);
         }
         [0xF0, 0x7D, 0x01, !self.is_gig() as u8, 0xF7]
@@ -128,6 +158,10 @@ impl Cm5 {
         }
         failed
     }
+}
+
+fn passed(since_ms: u32, limit_ms: u32, now_ms: u32) -> bool {
+    now_ms.wrapping_sub(since_ms) as i32 > limit_ms as i32
 }
 
 impl Default for Cm5 {

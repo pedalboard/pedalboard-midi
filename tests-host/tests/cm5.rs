@@ -108,11 +108,44 @@ fn ignores_other_messages() {
         &[][..],
         &[0xF0, 0x7D, 0x01, 0x01, 0xF7],
         &[0xF0, 0x7D, 0x02, 0x02, 0x00, 0xF7],
-        &[0xF0, 0x7D, 0x02, 0x00, 0x04, 0xF7],
+        &[0xF0, 0x7D, 0x02, 0x00, 0x06, 0xF7],
         &[0xF0, 0x7D, 0x02, 0x00, 0x01, 0x00, 0xF7],
         &[0xF0, 0x7E, 0x7F, 0x0D, 0x20, 0xF7],
     ] {
         assert!(!cm5.handle_sysex(other, 1_000));
         assert_eq!(cm5.badge(1_000), Badge::None);
     }
+}
+
+#[test]
+fn shutdown() {
+    let cm5 = Cm5::new();
+    cm5.handle_console(b"text from the first start", 500);
+    cm5.handle_sysex(&status(0, 1), 1_000);
+    cm5.handle_sysex(&status(0, 4), 2_000);
+    assert_eq!(cm5.badge(2_000), Badge::Busy);
+    cm5.handle_console(b"text from the shutdown itself", 3_000);
+    assert_eq!(cm5.badge(12_000), Badge::Busy);
+    assert_eq!(cm5.badge(12_001), Badge::Off);
+    assert_eq!(cm5.badge(3_600_000), Badge::Off);
+    cm5.request_other_mode(3_600_000);
+    assert!(cm5.take_failed_request());
+
+    cm5.handle_console(b"text from the next start", 3_700_000);
+    assert_eq!(cm5.badge(3_700_000), Badge::Busy);
+    assert_eq!(cm5.badge(3_730_001), Badge::Problem);
+    cm5.handle_sysex(&status(0, 1), 3_731_000);
+    assert_eq!(cm5.badge(3_731_000), Badge::None);
+}
+
+#[test]
+fn restart() {
+    let cm5 = Cm5::new();
+    cm5.handle_sysex(&status(1, 5), 1_000);
+    assert_eq!(cm5.badge(46_000), Badge::Busy);
+    cm5.request_other_mode(1_500);
+    assert!(cm5.take_failed_request());
+    assert_eq!(cm5.badge(46_001), Badge::Problem);
+    cm5.handle_sysex(&status(1, 2), 47_000);
+    assert_eq!(cm5.badge(47_000), Badge::GigSafe);
 }

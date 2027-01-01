@@ -46,6 +46,7 @@ pub fn draw_info_left<D: DrawTarget<Color = Gray4>>(
     writeln!(buf, "  {}", info.git_hash).ok();
     writeln!(buf).ok();
     writeln!(buf, "Presets: {}", info.preset_count).ok();
+    writeln!(buf, "Display errors: {}", info.display_errors).ok();
     writeln!(buf).ok();
     writeln!(buf, "---").ok();
     writeln!(buf, "Hold Vol+Gain").ok();
