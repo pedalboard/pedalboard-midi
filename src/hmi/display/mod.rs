@@ -330,6 +330,7 @@ impl<I2CL: I2c, I2CR: I2c> Displays<I2CL, I2CR> {
             Badge::Gig => ("GIG", false),
             Badge::GigSafe => ("GIG", true),
             Badge::Busy => ("...", false),
+            Badge::Off => ("OFF", false),
             Badge::Problem => ("!", true),
         };
         if let Some(display) = &mut self.display_l.driver {

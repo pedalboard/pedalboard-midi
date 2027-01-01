@@ -139,16 +139,19 @@ The bridge on the CM5 sends its status every second and on every change. The con
 | Message | Direction | Meaning |
 |---|---|---|
 | `F0 7D 01 <mode> F7` | to the CM5 | Request a mode: 0 studio, 1 gig |
-| `F0 7D 02 <mode> <health> F7` | from the CM5 | Status. Health: 0 busy, 1 ready, 2 ready and safe to cut the power, 3 rig not loaded |
+| `F0 7D 02 <mode> <health> F7` | from the CM5 | Status. Health: 0 busy, 1 ready, 2 ready and safe to cut the power, 3 rig not loaded, 4 shutting down, 5 restarting |
 
 | Badge next to button D | Meaning |
 |---|---|
 | none | Studio mode, all OK, or no CM5 |
 | `GIG` filled | Gig mode, the power can be cut |
 | `GIG` outlined | Gig mode, but the disk is still writable |
-| `...` | The CM5 is starting or changing the mode |
-| `!` | Rig not loaded, or no status for 5 seconds |
+| `...` | The CM5 is starting, stopping or changing the mode |
+| `OFF` | The CM5 was shut down normally, at least 10 seconds ago |
+| `!` | Rig not loaded, or no status for 5 seconds (45 seconds for a restart) |
 
 Before the first status, text on the CM5's serial console (UART1, GPIO 9, 115200 baud) shows that a CM5 is starting. If no status follows within 30 seconds, the badge changes to `!`. GPIO 8 stays an input, because an adapter on J16 may drive that line.
+
+When the CM5 is switched on again after `OFF`, text on the console changes the badge to `...` in the same way.
 
 Without a CM5, no message and no text arrive, so no badge is shown. A+F then shows `NO CM5`.
