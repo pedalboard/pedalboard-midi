@@ -42,6 +42,7 @@ pub mod config_mode;
 pub mod display;
 pub mod eeprom;
 pub mod events;
+pub mod gig_mode;
 pub mod ledring;
 pub mod leds;
 pub mod pe_handler;
